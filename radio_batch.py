@@ -1,3 +1,4 @@
+import copy
 import datetime
 import hashlib
 import html
@@ -428,9 +429,8 @@ def redact(text):
         if value and len(value) > 8:
             text = text.replace(value, f'<{name} redacted>')
 
-    # NOTEBOOKLM_AUTH_JSON は JSON なので、個々のクッキー値が単体で現れることがある
-    raw_auth = os.environ.get('NOTEBOOKLM_AUTH_JSON')
-    if raw_auth:
+    # ログインの中身は JSON なので、個々のクッキー値が単体で現れることがある
+    for raw_auth in _login_documents():
         try:
             for token in _iter_strings(json.loads(raw_auth)):
                 if len(token) > 16:
@@ -439,6 +439,19 @@ def redact(text):
             pass
 
     return text[:1500]
+
+
+def _login_documents():
+    """使っているログインの中身。環境変数か、前の回から引き継いだファイル（scripts/keep_session.py）。"""
+    documents = [os.environ.get('NOTEBOOKLM_AUTH_JSON')]
+    if os.environ.get('NOTEBOOKLM_HOME'):
+        try:
+            path = os.path.join(os.environ['NOTEBOOKLM_HOME'], 'profiles', 'default', 'storage_state.json')
+            with open(path, encoding='utf-8') as f:
+                documents.append(f.read())
+        except OSError:
+            pass
+    return [d for d in documents if d]
 
 
 def _iter_strings(obj):
@@ -1370,7 +1383,7 @@ def send_notification(webhook_url, episodes, waiting=(), given_up=(), waited=Fal
 
     waiting: 1 回の上限を超えて次の回にまわした記事。given_up: 何日も取り込めず、あきらめて既読にした記事。
     waited: 音声の完成を待ったか。待っていなければ、作成中のものを「開始した」とだけ言う。
-    told: ノートブックを用意できなかった前の回に、題名とリンクだけ知らせてある記事の URL（繰り返さない）。
+    told: 流せなかったことを、同じ日の前の回で知らせてある記事の URL（やり直しのたびに繰り返さない）。
     """
     if not webhook_url:
         print("No notification Webhook URL configured. (NOTIFY_WEBHOOK_URL is empty)")
@@ -1409,7 +1422,8 @@ def send_notification(webhook_url, episodes, waiting=(), given_up=(), waited=Fal
     if blocked:
         lines = '\n'.join(f'・{url}' for url in blocked)
         parts.append(f'⚠️ 以下はサイトのボット対策で本文を取り込めなかったから、ラジオには入ってないよ\n{lines}')
-    failed = [(a, reason) for e in episodes for a, reason in e.failed if not any(a is g for g in given_up)]
+    known = {*told, *(a['link'] for a in given_up)}
+    failed = [(a, reason) for e in episodes for a, reason in e.failed if a['link'] not in known]
     if failed:
         lines = '\n'.join(f'{article_line(a, is_discord)}\n　　{reason}' for a, reason in failed)
         parts.append(f'⚠️ 以下は取り込みに失敗したよ。未読のまま残して、次の回に自動で試し直すね\n{lines}')
@@ -1530,6 +1544,7 @@ def _notebook_title_patterns(config):
     # 週 1 回の取りこぼし検査が作るノートブック（Tech Radio Recall {date}）も、古くなれば同じ規則で消す
     if (config.get('weekly_check') or {}).get('recall'):
         topics.add(RECALL_TOPIC)
+        templates.append(recall_title_format(templates[0]))
     topic_re = '(?:' + '|'.join(re.escape(t) for t in sorted(topics)) + ')'
 
     patterns = []
@@ -2292,16 +2307,16 @@ def _advance_sitemap_state(state, result, processed_ids, now):
     state.pop(result['url'], None)
 
 
-def record_run(state, now, aired, skipped, blocked, first_runs, **details):
+def record_run(state, now, aired=(), skipped=(), blocked=(), first_run=(), **details):
     """この回に流したもの・見送ったもの・取り込めなかったものを state に残す（直近 MAX_RUN_HISTORY 回）。
 
     週 1 回の点検（scripts/weekly_check.py）が、フィードの中身と突き合わせて取りこぼしと二重放送を数えるために使う。
     実行ログは 90 日で消え、取り出すにも API が要るので、読み取りだけで済む state に置く。
+    details は番組の本数と音声の結果、利用枠の使用率、知らせた警告の印など。空のものは残さない。
     """
     runs = state.get(RUNS_KEY)
     runs = runs if isinstance(runs, list) else []
-    run = {'at': now.isoformat(), 'aired': aired, 'skipped': skipped, 'blocked': blocked, 'first_run': first_runs}
-    # details は番組の本数と音声の結果、利用枠の使用率など。点検とやり直しの回が見るだけで、既読の判定には使わない
+    run = {'at': now.isoformat(), 'aired': aired, 'skipped': skipped, 'blocked': blocked, 'first_run': first_run}
     run |= {k: v for k, v in details.items() if v}
     state[RUNS_KEY] = [*runs, run][-MAX_RUN_HISTORY:]
 
@@ -2315,6 +2330,40 @@ def runs_today(state, now):
         for r in (runs if isinstance(runs, list) else [])
         if isinstance(r, dict) and datetime.datetime.fromisoformat(r['at']).astimezone(LOCAL_TZ).date() == today
     ]
+
+
+def save_progress(state, feed_results, episodes, now, **facts):
+    """ここまでに作った番組の分だけ既読を進めて保存する。(保存した state, あきらめた記事) を返す。
+
+    番組を 1 本作るたびに呼ぶ。途中で止まっても（時間切れなど）、作り終わった番組の記事を次の回にもう一度
+    入れないため。渡された state は変えずに写しを進めるので、同じ回の中で何度呼んでも記録は 1 件になる。
+    既読にするのは、取り込めた記事と、取り込めないと確定した記事だけ。失敗した分は未読のまま持ち越す。
+    """
+    saved = copy.deepcopy(state)
+    planned = [e for e in episodes if not e.carried]
+    failed = [pair for e in planned for pair in e.failed]
+    given_up = count_source_failures(saved, failed, now)
+    blocked = sorted({url for e in planned for url, _title in e.blocked} | {a['link'] for a in given_up})
+    aired = [a['link'] for e in planned if e.status != NOT_PREPARED for a in e.included]
+    done = {*aired, *blocked}
+    articles = [a for e in planned for a in e.articles]
+    processed = [a for a in articles if a['link'] in done]
+    advance_state(saved, feed_results, processed, now, [a for a in articles if a['link'] not in done])
+
+    still_open = [e.to_state() for e in episodes if e.status in (STARTED, SCHEDULED, AUDIO_FAILED)]
+    saved[OPEN_KEY] = [*saved.get(OPEN_KEY, []), *still_open]
+    record_run(
+        saved,
+        now,
+        aired=aired,
+        blocked=blocked,
+        failed=sorted(saved[RETRIES_KEY]),
+        last_number=max((e.number for e in planned if e.status != NOT_PREPARED), default=0),
+        audio=dict(Counter(e.status for e in episodes)),
+        **facts,
+    )
+    save_state(saved)
+    return saved, given_up
 
 
 def advance_state(state, feed_results, processed, now=None, unprocessed=()):
@@ -2396,11 +2445,18 @@ def advance_state(state, feed_results, processed, now=None, unprocessed=()):
         }
 
 
+def recall_title_format(template):
+    """取りこぼし検査のノートブックの題名の型。{topic} の無い型でも、その日のラジオと同じ題名にしない。"""
+    return template if '{topic}' in template else template.replace('{date}', f'{RECALL_TOPIC} {{date}}')
+
+
 def notebook_title_for(config, topic=None, now=None):
     """ノートブック名は LOCAL_TZ（既定 JST）基準。runner は UTC なので明示しないと朝の回が前日名になる。"""
     now = now or datetime.datetime.now(LOCAL_TZ)
     today_str = now.astimezone(LOCAL_TZ).strftime('%Y-%m-%d')
     template = config.get('settings', {}).get('notebook_title_format', 'Tech Radio {date}')
+    if topic == RECALL_TOPIC:
+        template = recall_title_format(template)
     return template.format(date=today_str, topic=topic or DEFAULT_TOPIC)
 
 
@@ -2514,14 +2570,14 @@ def main():
             print(f"Warning: watch check failed: {redact(e)}", file=sys.stderr)
             warnings.append(('ページ更新監視', f'失敗: {type(e).__name__}'))
 
-        if warnings:
-            send_feed_warning(webhook_url, warnings)
+        # 朝の見回りは、失敗した回を同じ朝のうちにやり直す。前の回で知らせたことを、やり直しのたびに繰り返さない
+        run_at = datetime.datetime.now(UTC)
+        earlier = runs_today(state, run_at)
+        reported = {m for r in earlier for m in r.get('reported', [])}
+        warned = {message_id(f'{name}: {reason}'): (name, reason) for name, reason in warnings}
+        send_feed_warning(webhook_url, [w for mark, w in warned.items() if mark not in reported])
         # 鮮度の足切りで見送った記事（黙って消さず、一覧を知らせる）
         send_stale_notification(webhook_url, [e for r in feed_results for e in r.get('skipped', [])])
-
-        run_at = datetime.datetime.now(UTC)
-        stale_links = [e['link'] for r in feed_results for e in r.get('skipped', [])]
-        first_runs = [r['name'] for r in feed_results if r['first_run']]
 
         # 前の回に作れなかった音声の作り直しを先に置く。同じ条件なら、待たせている方から枠を使う
         redo, abandoned = reopen_episodes(state, run_at)
@@ -2530,14 +2586,19 @@ def main():
             send_maintenance_warning(webhook_url, f'🙅 {names} の音声は 48 時間作れなかったので、あきらめたよ')
         new_articles = select_articles(candidates) if candidates else []
         waiting = waiting_articles(feed_results, new_articles)
-        earlier = runs_today(state, run_at)
-        planned = plan_episodes(new_articles, first_number=sum(r.get('episodes', 0) for r in earlier) + 1)
+        planned = plan_episodes(new_articles, max((r.get('last_number', 0) for r in earlier), default=0) + 1)
+        facts = {
+            'skipped': [e['link'] for r in feed_results for e in r.get('skipped', [])],
+            'first_run': [r['name'] for r in feed_results if r['first_run']],
+            'waiting': [a['link'] for a in waiting if a['must_see']],
+            'login': os.environ.get('NOTEBOOKLM_SESSION'),  # 前の回から引き継げたか（scripts/keep_session.py）
+        }
 
         if not planned and not redo:
             print("No new articles detected.")
             send_no_news_notification(webhook_url)
             advance_state(state, feed_results, [])
-            record_run(state, run_at, [], stale_links, [], first_runs)
+            record_run(state, run_at, reported=list(warned), **facts)
             save_state(state)
             run_maintenance(config, state, webhook_url)
             return
@@ -2546,75 +2607,45 @@ def main():
         usage_before = read_usage()
 
         # 1. ノートブックの用意、ソースの追加と待機、音声の生成の開始。失敗は番組ごとに記録して先へ進む
+        episodes = [*redo, *planned]
         for episode in redo:
             start_audio(config, episode)
         notebooks = {}  # 題名 -> (ID, この実行で作ったか)。開けなければ例外
         for episode in planned:
             episode.at = run_at.isoformat()
             produce_episode(config, episode, notebooks)
-        episodes = redo + planned
+            save_progress(state, feed_results, episodes, run_at, reported=list(warned), **facts)
 
-        # 2. 状態保存（取り込めた記事と、取り込めないと確定した記事の分だけ既読を進める。失敗分は次回に持ち越す）。
-        #    音声の完成を待つ前に保存する。待っている間に実行が止まっても、同じ記事を二重に入れないため
-        failed = [pair for e in planned for pair in e.failed]
-        given_up = count_source_failures(state, failed, run_at)
-        retry_links = {a['link'] for a, _reason in failed} - {a['link'] for a in given_up}
-        blocked = sorted({url for e in planned for url, _title in e.blocked} | {a['link'] for a in given_up})
-        aired = [a['link'] for e in planned if e.status != NOT_PREPARED for a in e.included]
-        done = {*aired, *blocked}
-        advance_state(
-            state,
-            feed_results,
-            [a for a in new_articles if a['link'] in done],
-            unprocessed=[a for a in new_articles if a['link'] not in done],
-        )
-
-        def save_progress(**details):
-            still_open = [e.to_state() for e in episodes if e.status in (STARTED, SCHEDULED, AUDIO_FAILED)]
-            saved = dict(state)
-            saved[OPEN_KEY] = [*state[OPEN_KEY], *still_open]
-            record_run(
-                saved,
-                run_at,
-                aired,
-                stale_links,
-                blocked,
-                first_runs,
-                failed=sorted(retry_links),
-                waiting=[a['link'] for a in waiting if a['must_see']],
-                told=[a['link'] for e in planned if e.status == NOT_PREPARED for a in e.articles],
-                episodes=len(planned),
-                audio=dict(Counter(e.status for e in episodes)),
-                errors=[message_id(m) for m in episode_errors(episodes)],
-                **details,
-            )
-            save_state(saved)
-            return saved
-
-        saved = save_progress()
-
-        # 3. 音声の完成を見届ける（settings.audio_wait_minutes。0 なら「開始した」ところで知らせる）
+        # 2. 音声の完成を見届ける（settings.audio_wait_minutes。0 なら「開始した」ところで知らせる）
         if AUDIO_WAIT_MINUTES:
             wait_for_audio(episodes, AUDIO_WAIT_MINUTES)
-        saved = save_progress(usage={'before': usage_before, 'after': read_usage()})
+        errors = episode_errors(episodes)
+        saved, given_up = save_progress(
+            state,
+            feed_results,
+            episodes,
+            run_at,
+            told=[a['link'] for e in planned if e.status == NOT_PREPARED for a in e.articles],
+            usage={'before': usage_before, 'after': read_usage()},
+            reported=[*warned, *map(message_id, errors)],
+            **facts,
+        )
 
-        # 4. 通知の送信（取り込めなかった記事は番組の一覧に載せず、正直に別枠で報告）
-        told = {link for r in earlier for link in r.get('told', [])}
+        # 3. 通知の送信（取り込めなかった記事は番組の一覧に載せず、正直に別枠で報告）
+        told = {link for r in earlier for link in [*r.get('told', []), *r.get('failed', [])]}
         send_notification(webhook_url, episodes, waiting, given_up, waited=bool(AUDIO_WAIT_MINUTES), told=told)
 
-        # 5. メンテナンス（古いラジオの削除・停滞フィード検知。失敗しても本体は成功扱い）
+        # 4. メンテナンス（古いラジオの削除・停滞フィード検知。失敗しても本体は成功扱い）
         run_maintenance(config, saved, webhook_url)
 
-        # 6. 失敗の報告。やり直しの回でも同じ失敗が続くときに、同じ通知を繰り返さない
-        errors = episode_errors(episodes)
-        reported = {m for r in earlier for m in r.get('errors', [])}
+        # 5. 失敗の報告
         for message, titles in errors.items():
             if message_id(message) in reported:
                 print('The same error was already reported today; not repeating it.')
             else:
                 send_error_notification(webhook_url, message, '、'.join(dict.fromkeys(titles)))
-        if errors or retry_links:
-            # 0 以外で終わると、朝の見回り（.github/workflows/tick.yml）が同じ朝のうちにやり直す
+        if errors or saved[RETRIES_KEY]:
+            # 0 以外で終わると、朝の見回り（.github/workflows/morning-tick.yml）が同じ朝のうちにやり直す
             sys.exit(1)
         print("Batch process completed successfully.")
 

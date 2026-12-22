@@ -1,6 +1,7 @@
 import copy
 import datetime
 import json
+import os
 import subprocess
 import sys
 
@@ -701,6 +702,22 @@ def test_recall_notebooks_are_cleaned_up_only_when_enabled():
     assert matches({**config, 'weekly_check': {'recall': True}})
 
 
+def test_recall_notebook_never_shares_the_title_of_the_daily_radio():
+    """1 日 1 冊（{topic} の無い型）だと、検査のノートブックがその日のラジオと同じ題名になっていた。"""
+    config = {
+        'feeds': [{'name': 'A', 'url': 'https://a.example/feed'}],
+        'settings': {'notebook_title_format': 'Tech Radio {date}'},
+        'weekly_check': {'recall': True},
+    }
+    now = datetime.datetime(2026, 9, 1, 3, tzinfo=UTC)
+    title = rb.notebook_title_for(config, topic=rb.RECALL_TOPIC, now=now)
+    assert title == 'Tech Radio Recall 2026-09-01'
+    assert rb.notebook_title_for(config, topic='AI', now=now) == 'Tech Radio 2026-09-01'
+    patterns = rb._notebook_title_patterns(config)
+    assert any(p.fullmatch(title) for p in patterns)  # 古くなれば、これまでどおり掃除される
+    assert not any(p.fullmatch('Tech Radio メモ 2026-09-01') for p in patterns)
+
+
 def test_validate_weekly_check():
     base = {'feeds': [{'name': 'A', 'url': 'https://a.example/feed'}]}
     assert rb.validate_config({**base, 'weekly_check': {'recall': True, 'recall_query': 'q'}}) == []
@@ -722,6 +739,16 @@ def test_redact_removes_secrets(monkeypatch):
 
     assert 'SUPERSECRET' not in out
     assert 'abcdefghijklmnopqrstuvwxyz' not in out
+
+
+def test_redact_covers_a_login_carried_over_in_a_file(monkeypatch, tmp_path):
+    """ログインを引き継ぐとき（scripts/keep_session.py）は環境変数に無いので、ファイルから伏せる値を拾う。"""
+    login = tmp_path / 'profiles' / 'default' / 'storage_state.json'
+    login.parent.mkdir(parents=True)
+    login.write_text('{"cookies": [{"value": "rotated-cookie-value-0123"}]}')
+    monkeypatch.delenv('NOTEBOOKLM_AUTH_JSON', raising=False)
+    monkeypatch.setenv('NOTEBOOKLM_HOME', str(tmp_path))
+    assert 'rotated-cookie-value-0123' not in rb.redact('cookie=rotated-cookie-value-0123')
 
 
 def test_redact_truncates():
@@ -1633,8 +1660,8 @@ def test_audio_failure_marks_articles_read_and_reports(monkeypatch):
         raise subprocess.CalledProcessError(1, ['notebooklm', 'generate', 'audio'], output=stdout)
 
     monkeypatch.setattr(rb, 'generate_audio', fail)
-    advanced = []
-    monkeypatch.setattr(rb, 'advance_state', lambda state, results, processed, **kw: advanced.extend(processed))
+    read = []
+    monkeypatch.setattr(rb, 'advance_state', lambda state, results, processed, *_: read.append(processed))
     posted = []
     monkeypatch.setattr(rb, '_post_webhook', lambda url, payload, label: posted.append(payload))
     monkeypatch.setenv('NOTIFY_WEBHOOK_URL', 'https://hooks.slack.com/x')
@@ -1642,7 +1669,7 @@ def test_audio_failure_marks_articles_read_and_reports(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         rb.main()
     assert exc.value.code == 1
-    assert advanced == [art]  # 既読にする
+    assert read[-1] == [art]  # 既読にする
     dumped = json.dumps(posted, ensure_ascii=False)
     assert 'rate_limited' in dumped and '音声は未生成' in dumped and 'nb1' in dumped
 
@@ -1773,6 +1800,32 @@ def _invalid(mutate):
 def test_shipped_config_is_valid():
     """リポジトリの config.yaml 自体が検査を通る（警告もなし）。"""
     assert rb.validate_config(rb.load_config()) == []
+
+
+def test_schema_and_validator_accept_the_same_keys():
+    """config.schema.json（設定ビルダーが見る）と validate_config（実行時に見る）が、食い違わない。"""
+    with open(os.path.join(rb.BASE_DIR, 'config.schema.json'), encoding='utf-8') as f:
+        schema = json.load(f)
+    top, audio = schema['properties'], schema['$defs']['audio']['properties']
+    feed, settings = top['feeds']['items']['properties'], top['settings']['properties']
+    for documented, accepted in (
+        (top, rb.TOP_KEYS),
+        (feed, rb.FEED_KEYS),
+        (settings, rb.SETTINGS_KEYS),
+        (settings['limits']['properties'], rb.LIMITS_KEYS),
+        (settings['cleanup']['properties'], rb.CLEANUP_KEYS),
+        (audio, rb.AUDIO_KEYS),
+        (top['watch']['items']['properties'], rb.WATCH_KEYS),
+        (top['weekly_check']['properties'], rb.WEEKLY_CHECK_KEYS),
+        (feed['type']['enum'], rb.FEED_TYPES),
+        (feed['mode']['enum'], rb.FEED_MODES),
+        (feed['source_mode']['enum'], rb.SOURCE_MODES),
+        (feed['episode']['enum'], rb.EPISODE_KINDS),
+        (audio['length']['enum'], rb.AUDIO_LENGTHS),
+        (audio['format']['enum'], rb.AUDIO_FORMATS),
+        (audio['scope']['enum'], rb.AUDIO_SCOPES),
+    ):
+        assert set(documented) == accepted
 
 
 def test_valid_config_passes():

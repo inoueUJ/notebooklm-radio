@@ -95,6 +95,69 @@ def test_reconcile_ignores_new_feeds_blocked_articles_and_sitemaps():
     assert recon['missed'] == [] and recon['pending'] == []
 
 
+def test_reconcile_counts_sitemap_articles_that_are_still_waiting():
+    """2026-12-20 の点検は「待ち」に sitemap を数えず、Claude のブログに 16 本溜まっていたのに問題なしと言った。"""
+    old = entry(1, NOW - 3 * DAY) | {'must_see': True}
+    fresh = entry(2, NOW - datetime.timedelta(hours=3)) | {'must_see': True}  # 次の回で流れる途中
+    undated = entry(3, None)
+    blog = {'name': 'Blog', 'mode': 'sitemap', 'entries': [old, fresh, undated], 'unread': [old, fresh, undated]}
+    recon = wc.reconcile([{'at': (NOW - DAY).isoformat(), 'aired': []}], [blog], NOW)
+    assert [e['title'] for e in recon['pending']] == ['記事1', '記事3'] and recon['missed'] == []
+
+    text = wc.build_message('p', 20, [], [], recon, None, is_discord=False)
+    assert '待ち 2 本' in text and '1 日以上待っている記事（1 件' in text and '記事1' in text
+
+
+def test_feeds_that_became_identical_are_reported():
+    """2026-12: GitHub のラベル別フィードが 3 つとも全件を返すようになったが、取得は成功するので誰も気づかなかった。"""
+
+    def feed(name, numbers):
+        return rss_result([entry(i, NOW) for i in numbers], name=name)
+
+    problems = wc.same_feeds([feed('Actions', range(10)), feed('Security', range(1, 11)), feed('Other', range(20, 30))])
+    assert [name for name, _reason in problems] == ['Security'] and 'Actions と中身がほぼ同じ' in problems[0][1]
+    assert wc.same_feeds([feed('A', range(10)), feed('B', range(5, 15))]) == []  # 半分の重なりは普通にある
+    assert wc.same_feeds([feed('A', range(3)), feed('B', range(3))]) == []  # 数件では決めない
+
+
+def test_moved_sitemap_is_reported_until_the_config_is_fixed():
+    result = {'name': 'Blog', 'mode': 'sitemap', 'moved_to': 'https://s.example/new/', 'entries': []}
+    config = {'feeds': [{'name': 'Blog', 'type': 'sitemap', 'url': 'u', 'prefix': 'https://s.example/old/'}]}
+    ((name, reason),) = wc.moved_feeds(config, [result])
+    assert name == 'Blog' and 'https://s.example/new/' in reason
+    config['feeds'][0]['prefix'] = 'https://s.example/new/'
+    assert wc.moved_feeds(config, [result]) == []
+
+
+def test_operation_record_shows_start_times_audio_usage_and_login_age():
+    def run(day, hour, minute, **details):
+        at = datetime.datetime(2026, 7, day, hour, minute, tzinfo=rb.JST)
+        return {'at': at.isoformat(), 'aired': [], **details}
+
+    runs = [
+        run(18, 5, 12, audio={'completed': 6, 'text_only': 1}, usage={'after': {'five_hour': 61.6, 'weekly': 9}}),
+        run(19, 6, 31, audio={'audio_failed': 1}, login='kept'),
+        run(19, 7, 40, audio={'completed': 1}, login='kept'),  # やり直しの回。開始時刻には数えない
+    ]
+    (line,) = wc.operation_lines(runs, NOW, '2026-07-01')
+    assert '05:12〜06:31 に開始（2 日分）' in line
+    assert '完成 7・文章だけ 1・音声の失敗 1' in line
+    assert '62%（5 時間）・9%（週）' in line and 'ログインから 19 日（引き継ぎ 2 / 2 回）' in line
+
+    assert wc.operation_lines([], NOW) == []
+    assert '05:12 に開始（1 日分）' in wc.operation_lines(runs[:1], NOW)[0]  # 日付の記録が無くても困らない
+
+
+def test_login_renewal_is_suggested_before_it_expires():
+    """切れてから知らせると、その朝のラジオは作れない。引き継ぎが効いている間は、急かさない。"""
+    runs = [{'at': NOW.isoformat(), 'aired': []}]
+    assert 'setup.py renew' not in ''.join(wc.operation_lines(runs, NOW, '2026-06-16'))
+    assert 'setup.py renew' in ''.join(wc.operation_lines(runs, NOW, '2026-06-15'))  # 35 日
+    kept = [{**runs[0], 'login': 'kept'}]
+    assert 'setup.py renew' not in ''.join(wc.operation_lines(kept, NOW, '2026-06-01'))
+    assert 'setup.py renew' in ''.join(wc.operation_lines([*kept, {**runs[0], 'login': 'secret'}], NOW, '2026-06-01'))
+
+
 def test_reconcile_only_covers_the_recorded_period():
     """記録を取り始める前に流した記事を「流していない」と数えない（初回の週次点検）。"""
     before_history = entry(1, NOW - 5 * DAY)

@@ -2,10 +2,12 @@
 """週 1 回の点検。結果を Slack / Discord に 1 通だけ送る（.github/workflows/weekly-check.yml から実行）。
 
 1. フィードの健康状態: 取得できるか、実行のたびの警告（表示範囲あふれ・#位置リンク）が出ていないか、
-   URL で渡しているフィードの最新記事ページが取れるか（ボット対策の確認ページ・中身のないページ）。
+   URL で渡しているフィードの最新記事ページが取れるか（ボット対策の確認ページ・中身のないページ）、
+   別々に購読しているフィードの中身が同じになっていないか。
 2. 突き合わせ: state.json の実行記録（_runs）と今のフィードを比べ、この 1 週間に
-   「フィードに載ったのに流していない記事」と「二度流した記事」を数える。
-3. 取りこぼし検査（config の weekly_check.recall: true のとき）: NotebookLM の Deep Research に
+   「フィードに載ったのに流していない記事」と「二度流した記事」、まだ流れていない記事を数える。
+3. 運転の記録: 何時に始まったか、音声はできたか、利用枠とログインの余裕。
+4. 取りこぼし検査（config の weekly_check.recall: true のとき）: NotebookLM の Deep Research に
    この 1 週間の公式発表を探させ、購読しているサイトの記事なのにどのフィードにも無かったものを出す。
 
 state.json は読むだけで書き換えない。NotebookLM で行うのは Deep Research 用のノートブックを 1 冊作ることだけで、
@@ -41,6 +43,22 @@ LIST_MAX = 8
 MIN_PAGE_TEXT = 400
 # Deep Research の待ち時間（deep は 15〜30 分かかる）
 RESEARCH_TIMEOUT = 1800
+# 2 つのフィードの記事がこの割合以上重なっていたら、絞り込みが効かなくなったとみなす
+SAME_FEED_RATIO = 0.8
+SAME_FEED_MIN = 5
+# CI 用のログインがこの日数を過ぎたら、更新を勧める（これまで 15〜50 日で切れている）
+LOGIN_WARN_DAYS = 35
+# 運転の記録に載せる番組の状態と、利用枠の種類
+AUDIO_LABELS = {
+    rb.COMPLETED: '完成',
+    rb.STARTED: '開始',
+    rb.SCHEDULED: '枠待ち',
+    rb.TEXT_ONLY: '文章だけ',
+    rb.AUDIO_FAILED: '音声の失敗',
+    rb.NO_SOURCE: '取り込めず',
+    rb.NOT_PREPARED: '用意できず',
+}
+USAGE_LABELS = {'five_hour': '5 時間', 'weekly': '週'}
 # 固定している notebooklm CLI の版（CI と setup.py も同じファイルを読む）と、新しい版の問い合わせ先
 PIN_FILE = Path(__file__).resolve().parent.parent / 'requirements-notebooklm.txt'
 PYPI_URL = 'https://pypi.org/pypi/notebooklm-py/json'
@@ -80,10 +98,12 @@ def recent_runs(state, now):
 def reconcile(runs, results, now):
     """実行記録とフィードを突き合わせる。
 
-    results は rb.check_rss_feeds の結果（state のコピーに対して回したもの）。RSS のフィードだけを見る:
-    sitemap の日付は更新日なので「この 1 週間に出た記事」を決められない。
+    results は rb.check_rss_feeds の結果（state のコピーに対して回したもの）。
     流していない = 期間内（直近 24 時間を除く）に公開され、流した・見送った・取り込めなかったのどれでもなく、
     まだ未読で待っているのでもない記事。新しく足したフィードの初回分は既読化が仕様なので除く。
+    sitemap は日付が更新日で「この 1 週間に出た記事」を決められないので、流していない記事は数えない。
+    ただし、未読のまま待っている記事は数える。2026-12-20 の点検はこれを数えず、Claude のブログに
+    16 本溜まっていたのに「問題なし」と報告した。
     """
     # 記録がある期間だけを見る。記録を取り始める前に流した記事を「流していない」と数えないため
     if not runs:
@@ -108,6 +128,8 @@ def reconcile(runs, results, now):
 
     missed, pending = [], []
     for result in results:
+        if result.get('mode') == 'sitemap':
+            pending += [e for e in result.get('unread', []) if e['ts'] is None or e['ts'] <= now - SETTLE]
         if result.get('mode') != 'rss' or result['name'] in first_run_feeds or result.get('first_run'):
             continue
         threshold = rb.read_threshold(result['watermark'], result.get('floor'))
@@ -131,6 +153,74 @@ def reconcile(runs, results, now):
         'pending': pending,
         'no_history': False,
     }
+
+
+def same_feeds(results):
+    """別々に購読しているのに、中身がほとんど同じ RSS のフィードを探す。
+
+    2026-12 に GitHub の changelog が別のホストへ移り、ラベル別の 3 つのフィードが、どれも全件を返すように
+    なった。取得は成功するので警告は出ず、絞り込んでいたはずの記事が週に 5 本から 23 本に増えていた。
+    """
+    problems = []
+    feeds = [(r['name'], {norm(e['link']) for e in r['entries']}) for r in results if r.get('mode') == 'rss']
+    feeds = [(name, links) for name, links in feeds if len(links) >= SAME_FEED_MIN]
+    for i, (name, links) in enumerate(feeds):
+        for other, other_links in feeds[:i]:
+            shared = len(links & other_links)
+            if shared >= SAME_FEED_RATIO * min(len(links), len(other_links)):
+                reason = f'{other} と中身がほぼ同じ（{len(links)} 件中 {shared} 件）。フィードの絞り込みが効いていない'
+                problems.append((name, f'{reason}かもしれない'))
+                break
+    return problems
+
+
+def moved_feeds(config, results):
+    """記事の置き場所が移り、本体が自動で追いかけている sitemap のフィード。設定を直すまで毎週知らせる。"""
+    prefixes = {f['name']: f.get('prefix') for f in config.get('feeds', [])}
+    return [
+        (r['name'], f"記事の置き場所が移っている。config.yaml の prefix を {r['moved_to']} に書き換える")
+        for r in results
+        if r.get('moved_to') and r['moved_to'] != prefixes.get(r['name'])
+    ]
+
+
+def operation_lines(runs, now, login_date=None):
+    """運転の記録を 1〜2 行で。仕組みが効いているか（朝に始まり、音声ができ、枠とログインに余裕があるか）を見る。"""
+    facts = []
+    starts = {}  # 日付 -> その日の最初の回の時刻
+    for run in runs:
+        at = datetime.datetime.fromisoformat(run['at']).astimezone(rb.LOCAL_TZ)
+        starts[at.date()] = min(starts.get(at.date(), at), at)
+    if starts:
+        times = sorted(f'{at:%H:%M}' for at in starts.values())
+        facts.append(f"1 日の最初の回は {'〜'.join(dict.fromkeys([times[0], times[-1]]))} に開始（{len(times)} 日分）")
+
+    audio = Counter()
+    for run in runs:
+        audio.update(run.get('audio') or {})
+    results = [f'{label} {audio[status]}' for status, label in AUDIO_LABELS.items() if audio[status]]
+    if results:
+        facts.append(f"番組は {'・'.join(results)}")
+
+    usage = [(run.get('usage') or {}).get('after') or {} for run in runs]
+    peaks = [(label, max(u.get(kind, 0) for u in usage)) for kind, label in USAGE_LABELS.items() if usage]
+    if any(peak for _label, peak in peaks):
+        facts.append('利用枠は最大 ' + '・'.join(f'{peak:.0f}%（{label}）' for label, peak in peaks))
+
+    logins = [run['login'] for run in runs if run.get('login')]
+    kept = f'（引き継ぎ {logins.count("kept")} / {len(logins)} 回）' if logins else ''
+    try:
+        days = (now.astimezone(rb.LOCAL_TZ).date() - datetime.date.fromisoformat(login_date or '')).days
+        facts.append(f'ログインから {days} 日{kept}')
+    except ValueError:
+        days = 0  # 日付の記録が無い（手作業で更新した）
+    lines = [f"🎛 {'／'.join(facts)}"] if facts else []
+    if days >= LOGIN_WARN_DAYS and logins.count('kept') < max(len(logins), 1):
+        lines.append(
+            '🔑 CI 用のログインは、これまで 15〜50 日で切れている。切れる前に、手元で '
+            '`python3 scripts/setup.py renew` を実行しておくと安心（3 分ほど）'
+        )
+    return lines
 
 
 def probe_article(url):
@@ -190,6 +280,8 @@ def feed_scopes(config, results):
         if feed.get('type') == 'sitemap' and feed.get('prefix'):
             scopes.append((norm(feed['prefix']), not feed['prefix'].endswith('/')))
     for result in results:
+        if result.get('moved_to'):
+            scopes.append((norm(result['moved_to']), not result['moved_to'].endswith('/')))
         if result.get('mode') == 'sitemap' or not result['entries']:
             continue
         parents = [norm(e['link']).split('/')[:-1] for e in result['entries']]
@@ -339,19 +431,18 @@ def _link(url, title, is_discord):
     return f"{title}\n  {url}" if is_discord else f"<{url}|{title}>"
 
 
-def build_message(period, feed_total, warnings, article_problems, recon, recall, is_discord, update=None):
+def build_message(period, feed_total, warnings, article_problems, recon, recall, is_discord, update=None, extra=()):
     """週次点検の通知文。問題がなければ短く、あるときだけ中身を並べる。"""
     if recon.get('no_history'):
-        lines = [f"🗓 週次点検（{period}）", '突き合わせは、実行記録がたまる次回から']
-        lines += _problem_lines(warnings, article_problems, recon, recall, is_discord)
-        lines += _update_lines(update)
-        return '\n'.join(lines)
-    lines = [
-        f"🗓 週次点検（{period}）",
-        f"流した {len(recon['aired_links'])} 本・鮮度で見送り {recon['skipped']} 本・二重 {len(recon['duplicates'])} 本・"
-        f"流していない {len(recon['missed'])} 本・待ち {len(recon['pending'])} 本／"
-        f"フィード {feed_total - len({n for n, _ in warnings if n})} / {feed_total} 本が問題なし",
-    ]
+        summary = '突き合わせは、実行記録がたまる次回から'
+    else:
+        healthy = feed_total - len({name for name, _ in warnings if name})
+        summary = (
+            f"流した {len(recon['aired_links'])} 本・鮮度で見送り {recon['skipped']} 本・"
+            f"二重 {len(recon['duplicates'])} 本・流していない {len(recon['missed'])} 本・"
+            f"待ち {len(recon['pending'])} 本／フィード {healthy} / {feed_total} 本が問題なし"
+        )
+    lines = [f"🗓 週次点検（{period}）", summary, *extra]
     lines += _problem_lines(warnings, article_problems, recon, recall, is_discord)
     lines += _update_lines(update)
     return '\n'.join(lines)
@@ -379,6 +470,10 @@ def _problem_lines(warnings, article_problems, recon, recall, is_discord):
         lines += [
             f"・{_link(e['link'], e['title'], is_discord)}（{e['feed_name']}）" for e in recon['missed'][:LIST_MAX]
         ]
+    late = [e for e in recon['pending'] if e.get('must_see')]
+    if late:
+        lines.append(f"⏳ 優先フィードなのに、1 日以上待っている記事（{len(late)} 件。limits.solo を上げる目安）")
+        lines += [f"・{_link(e['link'], e['title'], is_discord)}（{e['feed_name']}）" for e in late[:LIST_MAX]]
     if recon['duplicates']:
         lines.append('⚠️ 二度流した記事')
         lines += [f"・{u}" for u in recon['duplicates'][:LIST_MAX]]
@@ -414,12 +509,14 @@ def main():
         state = rb.load_state()
         # 本体と同じ取得・判定を、state のコピーに対して回す（本物の state は変えない）
         _candidates, results, warnings = rb.check_rss_feeds(config, copy.deepcopy(state), now=now)
-        recon = reconcile(recent_runs(state, now), results, now)
+        warnings += same_feeds(results) + moved_feeds(config, results)
+        runs = recent_runs(state, now)
+        recon = reconcile(runs, results, now)
         article_problems = check_articles(config, results)
 
         recall = None
         if (config.get('weekly_check') or {}).get('recall'):
-            if not os.environ.get('NOTEBOOKLM_AUTH_JSON'):
+            if not (os.environ.get('NOTEBOOKLM_AUTH_JSON') or os.environ.get('NOTEBOOKLM_SESSION')):
                 recall = 'NOTEBOOKLM_AUTH_JSON が無い'
             else:
                 try:
@@ -448,15 +545,16 @@ def main():
             recall,
             is_discord,
             update=notebooklm_update(),
+            extra=operation_lines(runs, now, os.environ.get('NOTEBOOKLM_AUTH_UPDATED')),
         )
         print(text)
         if webhook_url:
-            rb._post_webhook(webhook_url, {'content': text} if is_discord else {'text': text}, 'Weekly check')
+            rb.post_text(webhook_url, text, 'Weekly check')
     except Exception as e:
         print(f"Weekly check failed: {rb.redact(e)}", file=sys.stderr)
         if webhook_url:
             text = f"🗓 週次点検が失敗した（{period}）: {rb.redact(rb.describe_failure(e))}"
-            rb._post_webhook(webhook_url, {'content': text} if is_discord else {'text': text}, 'Weekly check failure')
+            rb.post_text(webhook_url, text, 'Weekly check failure')
         sys.exit(1)
 
 

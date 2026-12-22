@@ -19,6 +19,9 @@ concurrency:
   group: weekly-check
   cancel-in-progress: false
 
+env:
+  KEEP_SESSION: 'false'  # rss-radio.yml と同じ値にする（同じログインを引き継ぐ）
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -55,8 +58,34 @@ jobs:
           python -c "import feedparser, yaml, httpx; print('pip の依存関係 OK')"
           command -v notebooklm
 
-      - name: 週次点検
+      - name: 引き継ぎの印を作る
+        id: login
+        if: ${{ env.KEEP_SESSION == 'true' }}
         env:
           NOTEBOOKLM_AUTH_JSON: ${{ secrets.NOTEBOOKLM_AUTH_JSON }}
+        run: echo "key=notebooklm-login-$(python scripts/keep_session.py id)-" >> "$GITHUB_OUTPUT"
+
+      - name: 前の回のログインを取り出す
+        if: ${{ env.KEEP_SESSION == 'true' }}
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: ~/.notebooklm-session/sealed.gpg
+          key: ${{ steps.login.outputs.key }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.login.outputs.key }}
+
+      - name: 週次点検
+        id: check
+        env:
+          NOTEBOOKLM_AUTH_JSON: ${{ secrets.NOTEBOOKLM_AUTH_JSON }}
+          NOTEBOOKLM_AUTH_UPDATED: ${{ vars.NOTEBOOKLM_AUTH_UPDATED }}  # setup.py がログインの日付を書く
           NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
-        run: python scripts/weekly_check.py
+        run: python scripts/keep_session.py run python scripts/weekly_check.py
+
+      - name: 新しくなったログインを次の回へ残す
+        if: ${{ !cancelled() && steps.check.outputs.sealed == 'true' }}
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ~/.notebooklm-session/sealed.gpg
+          key: ${{ steps.login.outputs.key }}${{ github.run_id }}-${{ github.run_attempt }}

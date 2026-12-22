@@ -287,7 +287,7 @@ def test_articles_over_the_solo_cap_wait_for_the_next_run_and_are_listed(radio):
 
     text = radio.run()  # 次の回で流れる。番号は同じ日の続きから
     assert len(radio.nlm.audio) == 3 and '新記事0' in text
-    assert rb.runs_today(radio.state, datetime.datetime.now(UTC))[-1]['episodes'] == 1
+    assert rb.runs_today(radio.state, datetime.datetime.now(UTC))[-1]['last_number'] == 3
 
 
 def test_priority_feed_ignores_the_per_feed_cap(radio):
@@ -389,6 +389,22 @@ def test_failed_source_stays_unread_and_is_retried(radio):
     assert radio.exit_code == 0 and '取り込みに失敗' not in text
     assert radio.state['_runs'][-1]['aired'] == [url]  # 変更履歴はもう流したので、この 1 件だけ
     assert radio.state['_retries'] == {}
+
+
+def test_retries_on_the_same_day_do_not_repeat_what_was_already_said(radio, monkeypatch):
+    """朝の見回りは、失敗した回を同じ朝に 2 回までやり直す。そのたびに同じ警告を送ると、通知を読まなくなる。"""
+    broken = {'name': 'Broken', 'url': 'https://broken.example/feed', 'topic': 'Claude'}
+    warm_up(radio, [BLOG, broken])
+    healthy = rb.fetch_feed
+    monkeypatch.setattr(rb, 'fetch_feed', lambda url: (None, 'HTTP 500') if 'broken' in url else healthy(url))
+    radio.nlm.refused_urls.add('https://s.example/blog/new')
+    add(radio, BLOG, blog_entry('new'))
+    text = radio.run()
+    assert '取り込みに失敗' in text and 'Broken: HTTP 500' in text
+    assert radio.run() == '' and radio.exit_code == 1  # まだ直っていないので、失敗として終わりはする
+    radio.nlm.refused_urls.clear()
+    text = radio.run()
+    assert '生成を開始したよ' in text and 'HTTP 500' not in text and radio.exit_code == 0
 
 
 def test_source_is_given_up_after_failing_on_three_days():
@@ -494,7 +510,7 @@ def test_waiting_confirms_completion_and_names_the_audio(radio):
         '2. Claude まとめ｜自動の題名2',
     ]
     last = radio.state['_runs'][-1]
-    assert last['audio'] == {'completed': 2} and last['episodes'] == 2
+    assert last['audio'] == {'completed': 2} and last['last_number'] == 2
     assert last['usage']['after'] == {'five_hour': 12.3, 'weekly': 5.0}
     assert radio.state['_open_audio'] == [] and len(radio.state['_runs']) == 1  # 待つ前と後で 2 回保存しても 1 件
 
@@ -566,6 +582,32 @@ def test_news_is_listed_even_when_the_radio_cannot_be_made(radio):
     assert radio.run() == '' and radio.exit_code == 1  # 同じ朝のやり直し。知らせてあることは繰り返さない
     radio.nlm.list = healthy
     assert '（3件）' in radio.run() and radio.exit_code == 0  # 直ったら、持ち越した記事でラジオを作る
+
+
+def test_progress_is_kept_even_if_the_batch_is_killed_midway(radio, monkeypatch):
+    """作り終わった番組の記事は、途中で止められた（時間切れなど）後の回にもう一度流さない。"""
+    warm_up(radio, [BLOG, CHANGELOG, OTHER])
+    radio.pages['https://s.example/blog/opus'] = page('Opus')
+    add(radio, BLOG, blog_entry('opus'))
+    add(radio, CHANGELOG, entry('2.1.300', 1, summary='x'))
+    add(radio, OTHER, entry('Queues', 2, summary='x'))
+    healthy = radio.nlm.source_add
+
+    def killed_on_the_third(args, text):
+        if len(radio.nlm.sources) == 2:
+            raise KeyboardInterrupt
+        return healthy(args, text)
+
+    monkeypatch.setattr(radio.nlm, 'source_add', killed_on_the_third)
+    with pytest.raises(KeyboardInterrupt):
+        radio.run()
+    (killed,) = radio.state['_runs']
+    assert len(killed['aired']) == 2 and killed['last_number'] == 2 and 'told' not in killed
+
+    monkeypatch.setattr(radio.nlm, 'source_add', healthy)
+    text = radio.run()
+    assert radio.state['_runs'][-1]['aired'] == ['https://example.com/Queues']
+    assert 'Queues' in text and 'opus' not in text.lower() and radio.state['_runs'][-1]['last_number'] == 3
 
 
 # --- 要点・通知の体裁 --------------------------------------------------------------------
