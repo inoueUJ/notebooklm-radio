@@ -39,3 +39,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/morning_tick.py
+
+      - name: 見回りの失敗を知らせる
+        # 定時の開始をこの見回りだけに任せるので、黙って止まると、ラジオもエラーも届かなくなる
+        if: failure()
+        env:
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/notify.py "🚨 朝の見回りが失敗したよ。続くようなら、ラジオが始まらないかもしれない"
