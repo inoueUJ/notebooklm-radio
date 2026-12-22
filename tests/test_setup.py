@@ -68,7 +68,7 @@ def test_doctor_reports_missing_tools_without_running_anything(monkeypatch, tmp_
     assert wizard.print_checks(checks) is False
 
 
-def test_doctor_warns_when_the_credential_is_older_than_three_weeks(monkeypatch, tmp_path):
+def test_doctor_warns_when_the_credential_is_older_than_five_weeks(monkeypatch, tmp_path):
     monkeypatch.setattr(wizard, 'LANG', 'en')
     monkeypatch.setattr(shutil, 'which', lambda name: None)
     monkeypatch.setattr(wizard, 'PROFILE_ROOT', tmp_path)
@@ -76,7 +76,7 @@ def test_doctor_warns_when_the_credential_is_older_than_three_weeks(monkeypatch,
     credential = tmp_path / 'ci' / 'storage_state.json'
     credential.parent.mkdir(parents=True)
     credential.write_text('{}')
-    old = (datetime.datetime.now() - datetime.timedelta(days=25)).timestamp()
+    old = (datetime.datetime.now() - datetime.timedelta(days=wizard.CREDENTIAL_WARN_DAYS + 1)).timestamp()
     import os
 
     os.utime(credential, (old, old))

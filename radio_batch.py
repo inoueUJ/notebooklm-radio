@@ -34,7 +34,7 @@ EPOCH = datetime.datetime(1970, 1, 1, tzinfo=UTC)
 # 1回の実行で1フィードから処理する記事数の上限（settings.limits.per_feed で上書き可）
 MAX_ARTICLES_PER_FEED = 3
 # 1回の実行で処理する記事数の全体上限（settings.limits.total で上書き可）。
-# 記事ごとに source wait が直列で走るため、上げすぎると30分タイムアウトを圧迫する。
+# 番組ごとにソースの取り込みを待つため、上げすぎるとバッチの制限時間（ワークフローで 50 分）を圧迫する。
 MAX_ARTICLES_TOTAL = 15
 # 1回の実行で作る「1 記事 1 本」（feeds[].episode: solo）の上限（settings.limits.solo で上書き可）。
 # 普段は届かない。サイトの作り替えや障害明けで記事が一度に現れたときに、音声の利用枠を使い切らないための歯止め
