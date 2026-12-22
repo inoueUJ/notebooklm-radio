@@ -81,7 +81,7 @@ OPEN_KEY = '_open_audio'
 OPEN_AUDIO_MAX_AGE = datetime.timedelta(hours=48)
 # 記事ページを自分で読みに行く上限（1 フィードあたり）。普段は 0〜7 件で、障害明けの歯止め
 MAX_PAGE_FETCHES = 30
-# NotebookLM が取り込めなかった記事を本文テキストで救うときの下限（これ未満は JavaScript 前提の空のページとみなす）
+# 記事ページから読めた本文がこれより短ければ、中身を読めていない（JavaScript で出すページなど）とみなす
 RESCUE_MIN_CHARS = 500
 # 通知に載せる要点（settings.solo_summary の答え）の行数。長く答えてきても、ここで切る
 SUMMARY_MAX_LINES = 3
@@ -1081,14 +1081,19 @@ def plan_episodes(articles, first_number=1):
 
 
 def material_chars(articles):
-    """音声の材料になる文字数。1 件でも分からない記事（中身を見ずに URL を渡すもの）があれば None。"""
-    sizes = [
-        len(a.get('summary') or '') if a.get('source_mode') == TEXT_SOURCE_MODE else len(a.get('page_text') or '')
-        for a in articles
-    ]
-    if any(not n and a.get('source_mode') != TEXT_SOURCE_MODE for n, a in zip(sizes, articles, strict=True)):
-        return None
-    return sum(sizes)
+    """音声の材料になる文字数。1 件でも分からない記事があれば None。
+
+    URL で渡す記事は、ページを読んでいないか、読めた本文が短すぎれば（JavaScript で中身を出すページなど）
+    「分からない」とする。短い記事と取り違えると、大事な記事の音声を min_chars で省いてしまう。
+    """
+    total = 0
+    for article in articles:
+        is_text = article.get('source_mode') == TEXT_SOURCE_MODE
+        size = len(article.get('summary' if is_text else 'page_text') or '')
+        if not is_text and size < RESCUE_MIN_CHARS:
+            return None
+        total += size
+    return total
 
 
 def produce_episode(config, episode, notebooks):
@@ -1313,6 +1318,11 @@ def post_text(webhook_url, text, label):
     _post_webhook(webhook_url, {'content': chunk} if is_discord else {'text': chunk}, label)
 
 
+def slack_safe(text, is_discord):
+    """Slack の記法を壊す文字を実体参照にする（"Use <Image> ..." のような題名や説明がある）。Discord はそのまま。"""
+    return text if is_discord else html.escape(text, quote=False)
+
+
 def article_line(article, is_discord, bullet='・'):
     """記事 1 件の行。出典を辿れるように、必ずリンクを付ける。"""
     # テキスト投入のうち要約しか入っていない分は、ラジオの情報量が違うので明示する
@@ -1321,9 +1331,7 @@ def article_line(article, is_discord, bullet='・'):
     origin = f"（{article['feed_name']}{'・要約のみ' if summary_only else ''}）"
     if is_discord:
         return f"{bullet}{article['title']}{origin}\n  {article['link']}"
-    # Slack のリンク記法を壊す文字は実体参照にする（"Use <Image> ..." のような題名がある）
-    title = article['title'].replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-    return f"{bullet}<{article['link']}|{title}>{origin}"
+    return f"{bullet}<{article['link']}|{slack_safe(article['title'], is_discord)}>{origin}"
 
 
 STATUS_NOTES = {
@@ -1346,13 +1354,13 @@ def episode_block(episode, is_discord, numbered, waited, notebook=''):
     if episode.solo:
         points = episode.summary or [articles[0].get('description') or '']
         lines = [article_line(articles[0], is_discord, number or '・') + note]
-        lines += [f'　　{point}' for point in points if point]
+        lines += [f'　　{slack_safe(point, is_discord)}' for point in points if point]
         return '\n'.join([notebook, *lines] if notebook else lines)
     lines = [f'{number}《{episode.topic}》{note}' + (f' {notebook}' if notebook else '')]
     for article in articles:
         lines.append(article_line(article, is_discord))
         if episode.status == TEXT_ONLY and article.get('summary'):
-            lines.append(f"　　{article['summary']}")
+            lines.append(f"　　{slack_safe(article['summary'], is_discord)}")
     return '\n'.join(lines)
 
 
@@ -1411,7 +1419,9 @@ def send_notification(webhook_url, episodes, waiting=(), given_up=(), waited=Fal
     if unmade:
         # ラジオにできなくても、何が出たかは読めるようにする（認証切れの朝に、発表まで見逃さないため）
         lines = '\n'.join(
-            article_line(a, is_discord) + (f"\n　　{a['description']}" if a.get('description') else '') for a in unmade
+            article_line(a, is_discord)
+            + (f"\n　　{slack_safe(a['description'], is_discord)}" if a.get('description') else '')
+            for a in unmade
         )
         parts.append(f'📰 ラジオは作れなかったけど、新着はこれだよ（{len(unmade)}件）\n{lines}')
     if waiting:
@@ -1425,7 +1435,7 @@ def send_notification(webhook_url, episodes, waiting=(), given_up=(), waited=Fal
     known = {*told, *(a['link'] for a in given_up)}
     failed = [(a, reason) for e in episodes for a, reason in e.failed if a['link'] not in known]
     if failed:
-        lines = '\n'.join(f'{article_line(a, is_discord)}\n　　{reason}' for a, reason in failed)
+        lines = '\n'.join(f'{article_line(a, is_discord)}\n　　{slack_safe(why, is_discord)}' for a, why in failed)
         parts.append(f'⚠️ 以下は取り込みに失敗したよ。未読のまま残して、次の回に自動で試し直すね\n{lines}')
     if given_up:
         lines = '\n'.join(article_line(a, is_discord) for a in given_up)

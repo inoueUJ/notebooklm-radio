@@ -466,6 +466,15 @@ def test_too_little_material_is_shown_as_text_instead_of_audio(radio):
     assert radio.run() == '😪 今回は新着なしだったよ。ラジオはおやすみ〜'
 
 
+def test_page_without_readable_text_is_not_mistaken_for_a_short_article(radio):
+    """JavaScript で中身を出すページは、こちらでは数文字しか読めない。短い記事と取り違えて音声を省かない。"""
+    warm_up(radio, [BLOG], audio={'min_chars': 600})
+    radio.pages['https://s.example/blog/opus'] = page('Opus', text='Loading...')
+    add(radio, BLOG, blog_entry('opus'))
+    radio.run()
+    assert len(radio.nlm.audio) == 1
+
+
 # --- 利用枠と、完成の見届け ---------------------------------------------------------------
 
 
@@ -649,6 +658,13 @@ def test_long_messages_are_split_at_line_breaks(monkeypatch):
 def test_slack_link_survives_angle_brackets_in_the_title():
     line = rb.article_line({'title': 'Use <Image> & more', 'link': 'https://e.example/a', 'feed_name': 'F'}, False)
     assert line == '・<https://e.example/a|Use &lt;Image&gt; &amp; more>（F）'
+
+
+def test_angle_brackets_in_summaries_are_escaped_only_for_slack():
+    article = {'title': 'T', 'link': 'https://e.example/a', 'feed_name': 'F', 'description': '<Image> の使い方'}
+    episode = rb.Episode('AI', [article], solo=True, status=rb.STARTED)
+    assert '　　&lt;Image&gt; の使い方' in rb.episode_block(episode, False, False, False)
+    assert '　　<Image> の使い方' in rb.episode_block(episode, True, False, False)
 
 
 # --- 設定の検査 ------------------------------------------------------------------------
