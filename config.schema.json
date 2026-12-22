@@ -89,7 +89,7 @@
         "audio": { "$ref": "#/$defs/audio", "description": "Audio Overview の全体の設定。topics.<name>.audio が、トピックごとに上書きします。" },
         "solo_audio": { "$ref": "#/$defs/audio", "description": "1 記事 1 本（episode: solo）の音声だけの上書き。audio と topics.<name>.audio の後に重ねます。まとめとは頼み方が違う（順に紹介するのではなく、その記事を掘り下げる）ので、prompt を分けられます。" },
         "solo_summary": { "type": "string", "minLength": 1, "description": "1 記事 1 本の音声ごとに NotebookLM に聞く問い。答えの最初の 3 行を通知に載せます（例: 記事の要点を 3 文で）。書かなければ聞かず、記事の公式の説明文を載せます。" },
-        "audio_wait_minutes": { "type": "integer", "minimum": 0, "default": 0, "description": "音声の完成を待つ最大の分数。待てば「できた」と知らせ、途中で失敗した音声をその場で作り直し、音声の題名に番号と出どころを付けます。0 なら生成を開始したところで知らせて終わり、結果は次の回の最初に確かめます。待つあいだ、GitHub Actions の実行時間を使います。" },
+        "audio_wait_minutes": { "type": "integer", "minimum": 0, "default": 0, "description": "音声の完成を待つ最大の分数。待てば「できた」と知らせ、途中で失敗した音声や、利用枠がいっぱいで断られた音声をその場で作り直し、音声の題名に番号と出どころを付けます。0 なら生成を開始したところで知らせて終わり、結果は次の回の最初に確かめます。待つあいだ、GitHub Actions の実行時間を使います。" },
         "cleanup": {
           "type": "object",
           "additionalProperties": false,

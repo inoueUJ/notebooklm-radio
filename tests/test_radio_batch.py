@@ -1998,7 +1998,8 @@ def test_main_scopes_audio_to_this_runs_sources(monkeypatch):
     monkeypatch.setattr(sys, 'argv', ['radio_batch.py'])
 
     rb.main()
-    assert calls == [{'language': 'ja', 'prompt': None, 'length': None, 'fmt': 'brief', 'source_ids': ['src-new']}]
+    (call,) = calls
+    assert call['source_ids'] == ['src-new'] and call['fmt'] == 'brief' and call['language'] == 'ja'
 
 
 # --- mode: latest（アグリゲータ向け、フィード単位のオプトイン） -----------------------------

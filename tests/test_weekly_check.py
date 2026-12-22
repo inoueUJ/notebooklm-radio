@@ -142,10 +142,28 @@ def test_operation_record_shows_start_times_audio_usage_and_login_age():
     (line,) = wc.operation_lines(runs, NOW, '2026-07-01')
     assert '05:12〜06:31 に開始（2 日分）' in line
     assert '完成 7・文章だけ 1・音声の失敗 1' in line
-    assert '62%（5 時間）・9%（週）' in line and 'ログインから 19 日（引き継ぎ 2 / 2 回）' in line
+    assert '62%（5 時間）・9%（週）／' in line and 'ログインから 19 日（引き継ぎ 2 / 2 回）' in line
 
     assert wc.operation_lines([], NOW) == []
     assert '05:12 に開始（1 日分）' in wc.operation_lines(runs[:1], NOW)[0]  # 日付の記録が無くても困らない
+
+
+def test_cost_per_audio_is_measured_only_when_every_audio_is_done():
+    """生成中の音声は、実際に使う分より多く枠を押さえている。途中の回を混ぜると、1 本の値が大きく出る。"""
+
+    def run(before, after, **audio):
+        return {'at': NOW.isoformat(), 'audio': audio, 'usage': {'before': before, 'after': after}}
+
+    runs = [
+        run({'five_hour': 2, 'weekly': 1}, {'five_hour': 72, 'weekly': 5}, completed=9, scheduled=1),
+        run({'five_hour': 0}, {'five_hour': 90}, completed=1, started=6),
+        run({'five_hour': 80}, {'five_hour': 5}, completed=3),  # 途中で 5 時間の枠が戻った
+        run({}, {'five_hour': 50}, completed=3),
+        run({'five_hour': 0}, {'five_hour': 10}, completed=1),
+    ]
+    assert wc.audio_cost(runs) == 8
+    assert '音声 1 本で 5 時間の枠の 8%' in wc.operation_lines(runs, NOW)[0]
+    assert wc.audio_cost(runs[1:4]) is None and wc.audio_cost([]) is None
 
 
 def test_login_renewal_is_suggested_before_it_expires():

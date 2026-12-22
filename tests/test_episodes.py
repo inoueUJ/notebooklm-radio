@@ -34,8 +34,9 @@ class FakeNotebookLM:
         self.sources = {}  # ID -> {'title', 'url', 'text'}
         self.audio = {}  # ID -> {'id', 'title', 'status', 'sources', 'args'}
         self.refused_urls = set()  # source add が失敗する URL
-        self.audio_errors = []  # generate audio のたびに先頭から投げる例外
+        self.audio_errors = []  # generate audio のたびに先頭から投げる例外（None なら成功）
         self.renders = []  # 音声の結末。先頭から 1 本ずつ使い、無ければ 'completed'
+        self.room = 99  # 同時に作れる音声の本数。生成中の音声が利用枠を押さえている様子をまねる
         self.answer = '1. 何が出たか [1]\n2. 何が変わるか [1, 2]\n3. **試せること**'
 
     def __call__(self, args, retries=1, input_text=None):
@@ -71,11 +72,14 @@ class FakeNotebookLM:
         return {'answer': self.answer}
 
     def generate_audio(self, args, _text):
-        if self.audio_errors:
-            raise self.audio_errors.pop(0)
+        error = self.audio_errors.pop(0) if self.audio_errors else None
+        if error:
+            raise error
         audio_id = f'audio-{len(self.audio) + 1}'
         used = [args[i + 1] for i, a in enumerate(args) if a == '-s']
         later = '--later' in args
+        if not later and sum(a['status'] == 'in_progress' for a in self.audio.values()) >= self.room:
+            raise cli_error('RATE_LIMITED')
         self.audio[audio_id] = {
             'id': audio_id,
             'title': f'自動の題名{len(self.audio) + 1}',
@@ -447,6 +451,22 @@ def test_retries_on_the_same_day_do_not_repeat_what_was_already_said(radio, monk
     assert '生成を開始したよ' in text and 'HTTP 500' not in text and radio.exit_code == 0
 
 
+def test_retry_on_the_same_morning_leaves_the_waiting_articles_alone(radio):
+    """溜まっているときに、やり直しのたびに上限まで新しい音声を作ると、利用枠を使い切ってまた失敗する。"""
+    warm_up(radio, [BLOG], limits={'solo': 2})
+    add(radio, BLOG, *[blog_entry(f'new-{i}', i) for i in range(4)])
+    radio.nlm.audio_errors = [cli_error('GENERATION_FAILED')]
+    radio.run()
+    assert radio.exit_code == 1 and len(radio.nlm.named('source', 'add')) == 2
+
+    radio.run()  # 朝の見回りが起動したやり直し。失敗した音声だけを作り直す
+    assert radio.exit_code == 0 and len(radio.nlm.named('source', 'add')) == 2
+    assert len(radio.state['_runs'][-1]['waiting']) == 2
+
+    radio.run()  # 失敗の残っていない回は、いつもどおり待っている記事を流す
+    assert len(radio.nlm.named('source', 'add')) == 4 and 'waiting' not in radio.state['_runs'][-1]
+
+
 def test_source_is_given_up_after_failing_on_three_days():
     """同じ日のやり直しは 1 回と数える。数時間の不調で、記事をあきらめない。"""
     state = {}
@@ -528,6 +548,27 @@ def test_rate_limit_switches_to_deferred_generation(radio):
     assert '--later' not in first and '--later' in second
     assert [a for a in second if a != '--later'] == first and second[-1] == '順に紹介'
     assert '枠が空いてから' in text and 'できたよ' not in text and radio.exit_code == 0
+
+
+def test_audio_refused_by_a_full_limit_starts_when_an_earlier_one_finishes(radio):
+    """生成中の音声が枠を押さえているだけなら、数分待てば続きを作れる。数時間後になる予約は、最後の手段にする。"""
+    warm_up(radio, [BLOG], audio_wait_minutes=10)
+    add(radio, BLOG, *[blog_entry(f'new-{i}', i) for i in range(5)])
+    radio.nlm.room = 2
+    text = radio.run()
+    assert 'ラジオが 5 本できたよ〜\n' in text and radio.exit_code == 0
+    assert not any('--later' in call for call in radio.nlm.named('generate', 'audio'))
+    assert radio.state['_open_audio'] == []
+
+
+def test_audio_still_refused_after_waiting_is_reserved(radio):
+    warm_up(radio, [BLOG], audio_wait_minutes=10)
+    add(radio, BLOG, *[blog_entry(f'new-{i}', i) for i in range(3)])
+    radio.nlm.room = 1
+    radio.nlm.audio_errors = [None, cli_error('RATE_LIMITED'), cli_error('RATE_LIMITED'), cli_error('RATE_LIMITED')]
+    text = radio.run()
+    assert 'ラジオが 1 本できたよ〜（あと 2 本は利用枠が空いてから）' in text and radio.exit_code == 0
+    assert sum('--later' in call for call in radio.nlm.named('generate', 'audio')) == 2
 
 
 def test_audio_that_could_not_start_is_remade_next_run(radio):

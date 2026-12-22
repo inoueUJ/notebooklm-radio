@@ -184,6 +184,23 @@ def moved_feeds(config, results):
     ]
 
 
+def audio_cost(runs):
+    """音声 1 本が 5 時間の枠の何 % を使ったかの平均（要点を聞いた分も含む）。測れる回が無ければ None。
+
+    生成中の音声は枠を多めに押さえているので、全部の音声が完成した回だけで測る。
+    """
+    spent = made = 0
+    for run in runs:
+        audio, usage = run.get('audio') or {}, run.get('usage') or {}
+        before, after = ((usage.get(key) or {}).get('five_hour') for key in ('before', 'after'))
+        unsettled = audio.get(rb.STARTED) or audio.get(rb.AUDIO_FAILED)
+        if before is None or after is None or after < before or unsettled:  # after < before は、途中で枠が戻った回
+            continue
+        spent += after - before
+        made += audio.get(rb.COMPLETED, 0)
+    return spent / made if made else None
+
+
 def operation_lines(runs, now, login_date=None):
     """運転の記録を 1〜2 行で。仕組みが効いているか（朝に始まり、音声ができ、枠とログインに余裕があるか）を見る。"""
     facts = []
@@ -205,7 +222,9 @@ def operation_lines(runs, now, login_date=None):
     usage = [(run.get('usage') or {}).get('after') or {} for run in runs]
     peaks = [(label, max(u.get(kind, 0) for u in usage)) for kind, label in USAGE_LABELS.items() if usage]
     if any(peak for _label, peak in peaks):
-        facts.append('利用枠は最大 ' + '・'.join(f'{peak:.0f}%（{label}）' for label, peak in peaks))
+        cost = audio_cost(runs)
+        per_audio = f'、音声 1 本で 5 時間の枠の {cost:.0f}%' if cost else ''
+        facts.append('利用枠は最大 ' + '・'.join(f'{peak:.0f}%（{label}）' for label, peak in peaks) + per_audio)
 
     logins = [run['login'] for run in runs if run.get('login')]
     kept = f'（引き継ぎ {logins.count("kept")} / {len(logins)} 回）' if logins else ''

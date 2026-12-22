@@ -952,7 +952,7 @@ def audio_length_for(length, chars):
     return 'short' if chars < 3_000 else 'default' if chars < 20_000 else 'long'
 
 
-def generate_audio(notebook_id, language='ja', prompt=None, length=None, fmt=None, source_ids=None):
+def generate_audio(notebook_id, language='ja', prompt=None, length=None, fmt=None, source_ids=None, later=False):
     print(f"Triggering audio generation (language: {language}, format: {fmt or 'default'})...")
     # --no-wait のため、これは「生成の開始」であって「完了」ではない。
     # --json 付き(run_notebooklm_json)で呼ぶのは、失敗時に CLI の封筒(code/message)を通知に
@@ -965,19 +965,11 @@ def generate_audio(notebook_id, language='ja', prompt=None, length=None, fmt=Non
     # -s を渡すとその回に入れた記事だけから音声を作る。渡さなければノートブック全体（scope: notebook）
     for sid in source_ids or ():
         args += ['-s', sid]
+    if later:
+        args.append('--later')  # 枠が空いてから作る予約。時刻は NotebookLM が決める（数時間後になる）
     if prompt:
         args.append(prompt)
-    try:
-        result = run_notebooklm_json(args)
-    except subprocess.CalledProcessError as e:
-        if not _is_rate_limited(e):
-            raise
-        # 利用枠は 5 時間ごとに戻る。--later で「枠が空いてから作る」予約に切り替える（時刻は NotebookLM が決める）
-        print('The usage limit is reached; asking NotebookLM to generate it later.')
-        try:
-            result = run_notebooklm_json(['generate', 'audio', '--later', *args[2:]])
-        except subprocess.CalledProcessError as later_error:
-            raise e from later_error
+    result = run_notebooklm_json(args)
     # 標準出力を捕捉したので、ログには要点だけ残す
     print(f"Audio generation {result.get('status', 'triggered')} (task: {result.get('task_id')})")
     return result
@@ -1013,7 +1005,8 @@ def summarize_source(notebook_id, source_id, question, fresh):
 # 番組の状態
 STARTED = 'started'  # 生成を開始した。完成はまだ確かめていない
 COMPLETED = 'completed'
-SCHEDULED = 'scheduled'  # 利用枠を使い切っていたので、枠が空いてから NotebookLM が作る
+QUEUED = 'queued'  # 利用枠がいっぱいで始められなかった。先に始めた音声が終わったら、この回のうちに始め直す
+SCHEDULED = 'scheduled'  # この回のうちに枠が空かなかったので、NotebookLM に予約した（数時間後に作られる）
 TEXT_ONLY = 'text_only'  # 材料が短すぎるので音声にせず、公式の文章を通知に載せる
 NO_SOURCE = 'no_source'  # 取り込めた記事が 1 件も無い
 AUDIO_FAILED = 'audio_failed'  # ソースは入ったが音声を作れなかった。次の回に音声だけ作り直す
@@ -1140,10 +1133,11 @@ def produce_episode(config, episode, notebooks):
         )
 
 
-def start_audio(config, episode):
+def start_audio(config, episode, later=False):
     """音声の生成を始める。作れなくてもソースは入っているので、記事は既読にし、音声だけを次の回に作り直す。
 
     記事を未読のまま残すと、次の回に同じ URL をもう一度入れて重複するだけになる。
+    利用枠がいっぱいなら QUEUED にして、start_queued がこの回のうちに始め直す。later なら、枠が空いてからの予約にする。
     """
     audio = audio_settings_for(config, episode.topic, episode.solo)
     try:
@@ -1155,13 +1149,27 @@ def start_audio(config, episode):
             fmt=audio.get('format'),
             # scope: run（既定）= この番組に入れた記事だけで 1 本。同じ日の別の回や別の番組の記事を混ぜない
             source_ids=episode.source_ids if episode.solo or audio.get('scope', 'run') == 'run' else None,
+            later=later,
         )
     except Exception as e:
+        if not later and _is_rate_limited(e):
+            print(f"[{episode.name}] The usage limit is reached; waiting for it to free up.")
+            episode.status = QUEUED
+            return
         print(f"[{episode.name}] Audio generation failed: {redact(e)}", file=sys.stderr)
         episode.status, episode.error, episode.task_id = AUDIO_FAILED, e, None
         return
     episode.task_id = (result or {}).get('task_id')
     episode.status = SCHEDULED if (result or {}).get('status') == 'scheduled' else STARTED
+
+
+def start_queued(config, episodes, later=False):
+    """利用枠がいっぱいで始められなかった音声を、並びの順に始め直す。まだいっぱいなら、そこでやめる。"""
+    for episode in episodes:
+        if episode.status == QUEUED:
+            start_audio(config, episode, later)
+            if episode.status == QUEUED:
+                break
 
 
 def audio_artifacts(notebook_id):
@@ -1174,12 +1182,19 @@ def audio_artifacts(notebook_id):
     return {a.get('id'): a for a in listing.get('artifacts', [])}
 
 
-def wait_for_audio(episodes, minutes):
+def wait_for_audio(config, episodes, minutes):
     """音声の完成を見届ける。失敗した音声は 1 度だけ作り直させ、完成したら番号と出どころの分かる題名を付ける。
 
+    生成中の音声は利用枠を多めに押さえ、完成すると余りを返す（無料枠を測った人の記録では、始めるとおよそ 45%、
+    完成後はおよそ 28%）。朝に 10 本以上をまとめて始めると、使い切っていなくても途中で断られるので、1 本終わる
+    たびに残りを始め直す。
     時間切れになった番組は「作成中」のまま残し、次の回の最初に確かめる（reopen_episodes）。
     """
-    waiting = [e for e in episodes if e.status == STARTED and e.task_id]
+
+    def in_progress():
+        return [e for e in episodes if e.status == STARTED and e.task_id]
+
+    waiting = in_progress()
     deadline = time.monotonic() + minutes * 60
     while waiting and time.monotonic() < deadline:
         time.sleep(AUDIO_POLL_SECONDS)
@@ -1195,7 +1210,9 @@ def wait_for_audio(episodes, minutes):
                 elif artifact.get('status') == 'failed':
                     episode.status, episode.task_id = AUDIO_FAILED, None
                     episode.error = RuntimeError('音声の生成が 2 回続けて途中で失敗した')
-        waiting = [e for e in waiting if e.status == STARTED]
+        if any(e.status != STARTED for e in waiting):
+            start_queued(config, episodes)
+        waiting = in_progress()
     print('Audio: ' + ', '.join(f'{n} {status}' for status, n in Counter(e.status for e in episodes).items()))
 
 
@@ -1341,7 +1358,7 @@ STATUS_NOTES = {
     TEXT_ONLY: '（短い更新だけなので音声は作らず、公式の文章をそのまま載せるね）',
     NO_SOURCE: '（音声は未生成）',
     AUDIO_FAILED: '（音声は未生成。次の回に自動で作り直すよ）',
-}
+}  # QUEUED は、知らせる前に必ず別の状態になる
 
 
 def episode_block(episode, is_discord, numbered, waited, notebook=''):
@@ -1375,7 +1392,9 @@ def headline(episodes):
         first = '🎙️ 新しい記事はなかったけど、前の回に作れなかったラジオを作り直したよ'
     count = Counter(e.status for e in episodes)
     if count[COMPLETED]:
-        rest = f'（あと {count[STARTED]} 本は作成中）' if count[STARTED] else ''
+        left = [f'{count[STARTED]} 本は作成中'] if count[STARTED] else []
+        left += [f'{count[SCHEDULED]} 本は利用枠が空いてから'] if count[SCHEDULED] else []
+        rest = f"（あと {'、'.join(left)}）" if left else ''
         return f'{first}\nラジオが {count[COMPLETED]} 本できたよ〜{rest}'
     if count[STARTED]:
         return f'{first}\nラジオの生成を開始したよ〜' + (f'（{count[STARTED]}本）' if count[STARTED] > 1 else '')
@@ -2352,6 +2371,11 @@ def runs_today(state, now):
     ]
 
 
+def is_unfinished(run):
+    """その回に、作れなかった番組か、取り込めなかった記事が残ったか（main が 0 以外で終わる条件）。"""
+    return bool(run.get('failed') or {AUDIO_FAILED, NOT_PREPARED, QUEUED} & (run.get('audio') or {}).keys())
+
+
 def save_progress(state, feed_results, episodes, now, **facts):
     """ここまでに作った番組の分だけ既読を進めて保存する。(保存した state, あきらめた記事) を返す。
 
@@ -2370,7 +2394,7 @@ def save_progress(state, feed_results, episodes, now, **facts):
     processed = [a for a in articles if a['link'] in done]
     advance_state(saved, feed_results, processed, now, [a for a in articles if a['link'] not in done])
 
-    still_open = [e.to_state() for e in episodes if e.status in (STARTED, SCHEDULED, AUDIO_FAILED)]
+    still_open = [e.to_state() for e in episodes if e.status in (STARTED, QUEUED, SCHEDULED, AUDIO_FAILED)]
     saved[OPEN_KEY] = [*saved.get(OPEN_KEY, []), *still_open]
     record_run(
         saved,
@@ -2610,7 +2634,10 @@ def main():
         if abandoned:
             names = '、'.join(abandoned)
             send_maintenance_warning(webhook_url, f'🙅 {names} の音声は 48 時間作れなかったので、あきらめたよ')
-        new_articles = select_articles(candidates) if candidates else []
+        # 失敗した回のやり直しでは、その回が次にまわした記事に手を付けない。溜まっているときに、やり直すたびに
+        # 上限まで新しい音声を作ると、利用枠を使い切ってまた失敗する
+        put_off = set(earlier[-1].get('waiting', [])) if earlier and is_unfinished(earlier[-1]) else set()
+        new_articles = select_articles([a for a in candidates if a['link'] not in put_off])
         waiting = waiting_articles(feed_results, new_articles)
         planned = plan_episodes(new_articles, max((r.get('last_number', 0) for r in earlier), default=0) + 1)
         facts = {
@@ -2644,7 +2671,8 @@ def main():
 
         # 2. 音声の完成を見届ける（settings.audio_wait_minutes。0 なら「開始した」ところで知らせる）
         if AUDIO_WAIT_MINUTES:
-            wait_for_audio(episodes, AUDIO_WAIT_MINUTES)
+            wait_for_audio(config, episodes, AUDIO_WAIT_MINUTES)
+        start_queued(config, episodes, later=True)
         errors = episode_errors(episodes)
         saved, given_up = save_progress(
             state,
@@ -2671,7 +2699,7 @@ def main():
                 print('The same error was already reported today; not repeating it.')
             else:
                 send_error_notification(webhook_url, message, '、'.join(dict.fromkeys(titles)))
-        if errors or saved[RETRIES_KEY]:
+        if is_unfinished(saved[RUNS_KEY][-1]):
             # 0 以外で終わると、朝の見回り（.github/workflows/morning-tick.yml）が同じ朝のうちにやり直す
             sys.exit(1)
         print("Batch process completed successfully.")
