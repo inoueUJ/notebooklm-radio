@@ -27,7 +27,12 @@ USED_OPTIONS = {
     ('source', 'delete'): ['-y', '--notebook', '--json'],
     ('source', 'add-research'): ['--mode', '--no-wait', '--notebook', '--prompt-file', '--json'],
     ('research', 'wait'): ['-n', '--timeout', '--json'],
-    ('generate', 'audio'): ['--no-wait', '--notebook', '--language', '--format', '--length', '-s', '--json'],
+    ('generate', 'audio'): ['--no-wait', '--later', '--notebook', '--language', '--format', '--length', '-s', '--json'],
+    ('artifact', 'list'): ['--type', '--notebook', '--json'],
+    ('artifact', 'retry'): ['--notebook', '--json'],
+    ('artifact', 'rename'): ['--notebook', '--json'],
+    ('ask',): ['--notebook', '-s', '--new', '-y', '--json'],
+    ('usage',): ['--json'],
     ('auth', 'check'): ['--test', '--passive', '--json'],
     ('login',): ['--fresh'],
 }
@@ -70,7 +75,7 @@ def test_config_enums_are_accepted_by_the_cli(tmp_path):
     """config.yaml で許している音声の形式・長さ、テキスト投入、Deep Research の mode を CLI も受け付ける。"""
     _cli_or_skip()
     audio = _help(('generate', 'audio'), tmp_path)
-    for value in rb.AUDIO_FORMATS | rb.AUDIO_LENGTHS:
+    for value in rb.AUDIO_FORMATS | rb.CLI_AUDIO_LENGTHS:
         assert value in audio, f'generate audio no longer accepts {value!r}'
     assert 'text' in _help(('source', 'add'), tmp_path)
     assert 'deep' in _help(('source', 'add-research'), tmp_path)

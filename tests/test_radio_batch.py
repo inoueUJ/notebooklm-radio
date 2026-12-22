@@ -35,6 +35,12 @@ def make_feed(count, start=None, newest_first=True):
     return FakeFeed(list(reversed(entries)) if newest_first else entries)
 
 
+@pytest.fixture(autouse=True)
+def no_page_fetch(monkeypatch):
+    """記事ページは読みに行かない（テストは通信しない）。読めたときの動きは、各テストが差し替えて確かめる。"""
+    monkeypatch.setattr(rb, 'fetch_page', lambda url: None)
+
+
 @pytest.fixture
 def feed_box(monkeypatch):
     """fetch_feed を差し替え、テスト側からフィードの中身を入れ替えられるようにする。"""
@@ -212,6 +218,20 @@ def test_new_feed_on_known_host_still_airs_a_newer_latest(feed_box):
     assert run_once(state, feed_box, config)[0] == ['記事2']
 
 
+def test_new_feed_does_not_replay_an_article_aired_from_another_feed(feed_box):
+    """フィードの URL が別のホストへ移っても、直近に流した記事を初回の 1 件に選ばない。
+
+    2026-12 の実例: GitHub Changelog が github.blog から blog.github.com へ移った。
+    """
+    moved = {'feeds': [{'name': 'Moved', 'url': 'https://new-host.example/feed'}]}
+    aired = {'at': BASE.isoformat(), 'aired': ['https://example.com/2'], 'skipped': [], 'blocked': []}
+    state = {rb.RUNS_KEY: [aired]}
+    feed_box['feed'] = feed_of((1, BASE), (2, BASE + DAY))
+    assert run_once(state, feed_box, moved)[0] == []
+    feed_box['feed'] = feed_of((1, BASE), (2, BASE + DAY), (3, BASE + 2 * DAY))
+    assert run_once(state, feed_box, moved)[0] == ['記事3']
+
+
 def test_backdated_late_entry_is_detected(feed_box):
     """透かしより前の日付で後から差し込まれた記事も拾う。
 
@@ -346,6 +366,17 @@ def test_first_run_does_not_air_a_stale_latest(feed_box, monkeypatch):
     assert candidates == [] and not results[0].get('skipped')  # 初回の既読化は見送りとして数えない
 
 
+def test_priority_feed_is_not_cut_by_age(feed_box, monkeypatch):
+    """「絶対に逃したくない」と決めたフィードの記事は、障害明けに古くなっていても流す。"""
+    monkeypatch.setattr(rb, 'MAX_AGE_HOURS', 72)
+    config = {'feeds': [{**CONFIG['feeds'][0], 'priority': True}]}
+    feed_box['feed'] = feed_of((1, BASE))
+    state = {}
+    run_once(state, feed_box, config)
+    feed_box['feed'] = feed_of((1, BASE), (2, BASE + DAY))  # BASE は何か月も前
+    assert run_once(state, feed_box, config)[0] == ['記事2']
+
+
 def test_dateless_entries_are_never_stale(feed_box, monkeypatch):
     monkeypatch.setattr(rb, 'MAX_AGE_HOURS', 72)
     feed_box['feed'] = rb.SimpleNamespace(entries=[FakeEntry(1)])
@@ -361,13 +392,13 @@ def test_stale_notification_lists_newest_first_and_caps(monkeypatch):
     monkeypatch.setattr(rb, '_post_webhook', lambda url, payload, label: posted.append(payload))
     arts = [
         {'title': f't{i}', 'link': f'https://e.example/{i}', 'feed_name': 'F', 'ts': BASE + i * HOUR}
-        for i in range(rb.STALE_LIST_MAX + 3)
+        for i in range(rb.LIST_MAX + 3)
     ]
     rb.send_stale_notification('https://hooks.slack.com/x', arts + arts[:1])  # 同じ URL は 1 回だけ
 
     text = posted[0]['text']
-    assert '72 時間' in text and f'（{rb.STALE_LIST_MAX + 3}件）' in text
-    assert text.index(f't{rb.STALE_LIST_MAX + 2}') < text.index('t3')  # 新しい順
+    assert '72 時間' in text and f'（{rb.LIST_MAX + 3}件）' in text
+    assert text.index(f't{rb.LIST_MAX + 2}') < text.index('t3')  # 新しい順
     assert 'ほか 3 件' in text
 
 
@@ -710,9 +741,10 @@ SITEMAP_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
 
 
 class FakeResponse:
-    def __init__(self, content=b'', status_code=200):
+    def __init__(self, content=b'', status_code=200, url=''):
         self.content = content
         self.status_code = status_code
+        self.url = url  # 転送をたどった後の URL
 
 
 def test_sitemap_feed_filters_by_prefix_and_reads_lastmod(monkeypatch):
@@ -870,8 +902,8 @@ def test_sitemap_seen_saved_with_trailing_slash_still_matches(monkeypatch):
     assert sitemap_run(SITEMAP_CONFIG, state) == []
 
 
-def sitemap_of(paths):
-    urls = ''.join(f'<url><loc>https://example.com/news/{p}</loc></url>' for p in paths)
+def sitemap_of(paths, base='https://example.com/news/'):
+    urls = ''.join(f'<url><loc>{base}{p}</loc></url>' for p in paths)
     return f'<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{urls}</urlset>'.encode()
 
 
@@ -890,6 +922,75 @@ def test_sitemap_mass_url_change_is_rebaselined_with_a_warning(monkeypatch):
 
     box['content'] = sitemap_of([*(f'2026/post-{i}' for i in range(12)), '2026/brand-new'])
     assert sitemap_run(SITEMAP_CONFIG, state) == ['https://example.com/news/2026/brand-new']
+
+
+def moving_site(monkeypatch, box):
+    """box['paths'] を sitemap に載せ、box['moved'] の対応で古い URL を新しい URL へ転送するサイト。"""
+
+    def get(url, **kw):
+        if url.endswith('/sitemap.xml'):
+            return FakeResponse(sitemap_of(box['paths'], 'https://s.example'))
+        path = url.removeprefix('https://s.example')
+        if path in box['moved']:
+            return FakeResponse(url='https://s.example' + box['moved'][path])
+        return FakeResponse(url=url, status_code=404)
+
+    monkeypatch.setattr(rb.httpx, 'get', get)
+
+
+def moved_config(prefix):
+    url = 'https://s.example/sitemap.xml'
+    return {'feeds': [{'name': 'S', 'type': 'sitemap', 'url': url, 'prefix': f'https://s.example{prefix}'}]}
+
+
+def test_sitemap_move_is_followed_without_losing_the_next_article(monkeypatch):
+    """2026-10 の実例: claude.com の記事が /blog/ から /resources/articles/ へ移り、1 か月で 26 本を逃した。
+
+    古い記事の転送先から新しい置き場所を見つけ、既読も読み替える。引っ越しと同時に出た記事は流れる。
+    """
+    old = [f'/blog/p{i}' for i in range(8)]
+    new = [f'/resources/articles/p{i}' for i in range(8)]
+    box = {'paths': old, 'moved': {}}
+    moving_site(monkeypatch, box)
+    state = {}
+    sitemap_run(moved_config('/blog/'), state)
+
+    box.update(paths=[*new, '/resources/articles/fresh', '/resources/guides/x'], moved=dict(zip(old, new, strict=True)))
+    _candidates, _results, warnings = rb.check_rss_feeds(moved_config('/blog/'), state)
+    assert '/resources/articles/ へ移っていた' in warnings[0][1] and len(warnings) == 1
+    assert sitemap_run(moved_config('/blog/'), state) == ['https://s.example/resources/articles/fresh']
+
+    # 次の回からは覚えた場所を読む。毎回は警告しない
+    box['paths'].append('/resources/articles/next')
+    _candidates, _results, warnings = rb.check_rss_feeds(moved_config('/blog/'), state)
+    assert warnings == []
+
+    # config.yaml を書き換えても、初回扱い（全部既読）にならない
+    assert sitemap_run(moved_config('/resources/articles/'), state) == ['https://s.example/resources/articles/next']
+    assert list(state) == ['sitemap:https://s.example/sitemap.xml:https://s.example/resources/articles/']
+
+
+def test_sitemap_move_needs_two_articles_that_agree(monkeypatch):
+    """1 件だけの転送（記事の統合や削除）や、トップページへの転送を、引っ越しと取り違えない。"""
+    box = {'paths': ['/blog/p1', '/blog/p2', '/blog/p3'], 'moved': {}}
+    moving_site(monkeypatch, box)
+    state = {}
+    sitemap_run(moved_config('/blog/'), state)
+    before = copy.deepcopy(state)
+
+    box.update(paths=['/new/p1', '/other'], moved={'/blog/p1': '/new/p1', '/blog/p2': '/', '/blog/p3': '/'})
+    _candidates, _results, warnings = rb.check_rss_feeds(moved_config('/blog/'), state)
+    assert rb.NO_MATCHING_URL in warnings[0][1]
+    assert sitemap_run(moved_config('/blog/'), state) == [] and state == before
+
+
+def test_moved_partial_prefix_keeps_its_filter(monkeypatch):
+    """anthropic.com/claude- のように途中で終わる prefix は、絞り込みの部分を引っ越し先にも引き継ぐ。"""
+    moved = {f'/claude-{i}': f'/models/claude-{i}' for i in range(3)}
+    box = {'paths': [], 'moved': moved}
+    moving_site(monkeypatch, box)
+    seen = [f'https://s.example{p}' for p in moved]
+    assert rb.find_moved_prefix('https://s.example/claude-', seen) == 'https://s.example/models/claude-'
 
 
 def test_sitemap_legacy_watermark_state_is_migrated(monkeypatch):
@@ -1111,34 +1212,49 @@ def test_dateless_only_feed_is_not_reprocessed(feed_box):
 # --- 通知と音声プロンプト -----------------------------------------------------
 
 
-def test_notification_includes_article_urls(monkeypatch):
-    posted = []
-    monkeypatch.setattr(rb, '_post_webhook', lambda url, payload, label: posted.append(payload))
-    articles = [{'title': '新機能', 'link': 'https://example.com/post', 'feed_name': 'Example'}]
-    rb.send_notification('https://hooks.slack.com/x', articles)
+def article(link, title='記事', feed_name='Example', **kw):
+    return {'title': title, 'link': link, 'feed_name': feed_name, **kw}
+
+
+def episode(*articles, topic='AI', status=rb.STARTED, notebook=('Tech Radio AI 2026-09-25', 'nb-ai'), **kw):
+    title, notebook_id = notebook
+    return rb.Episode(topic, list(articles), status=status, notebook_title=title, notebook_id=notebook_id, **kw)
+
+
+@pytest.fixture
+def posted(monkeypatch):
+    """webhook に送った中身の一覧。"""
+    box = []
+    monkeypatch.setattr(rb, '_post_webhook', lambda url, payload, label: box.append(payload))
+    return box
+
+
+SLACK = 'https://hooks.slack.com/x'
+
+
+def test_notification_includes_article_urls(posted):
+    rb.send_notification(SLACK, [episode(article('https://example.com/post', '新機能'))])
     assert 'https://example.com/post' in posted[0]['text']
 
 
-def test_notification_groups_by_topic_and_reports_blocked(monkeypatch):
-    posted = []
-    monkeypatch.setattr(rb, '_post_webhook', lambda url, payload, label: posted.append(payload))
-    articles = [
-        {'title': 'A', 'link': 'https://a.example/1', 'feed_name': 'F1', 'topic': 'AI'},
-        {'title': 'B', 'link': 'https://b.example/2', 'feed_name': 'F2', 'topic': 'Infra'},
-    ]
-    blocked = [('https://openai.example/3', 'Just a moment...')]
-    rb.send_notification('https://hooks.slack.com/x', articles, blocked)
+def test_notification_groups_by_topic_and_reports_blocked(posted):
+    blocked = article('https://openai.example/3', '読めない記事')
+    ai = episode(article('https://a.example/1'), blocked, blocked=[(blocked['link'], 'Just a moment...')])
+    infra = episode(article('https://b.example/2'), topic='Infra', notebook=('Tech Radio Infra 2026-09-25', 'nb-infra'))
+    rb.send_notification(SLACK, [ai, infra])
 
     text = posted[0]['text']
     assert '《AI》' in text and '《Infra》' in text
-    assert 'ボット対策' in text and 'https://openai.example/3' in text
+    assert '（2件）' in text  # 取り込めなかった記事は、流した件数に数えない
+    assert 'ボット対策' in text and 'https://openai.example/3' in text and '読めない記事' not in text
 
 
-def test_notification_with_only_blocked_articles(monkeypatch):
+def test_notification_with_only_blocked_articles(posted):
     """全記事がボット対策ページだった場合も、「生成開始」とは言わずに警告だけ送る。"""
-    posted = []
-    monkeypatch.setattr(rb, '_post_webhook', lambda url, payload, label: posted.append(payload))
-    rb.send_notification('https://hooks.slack.com/x', [], [('https://openai.example/3', 'Just a moment...')])
+    blocked = article('https://openai.example/3')
+    rb.send_notification(
+        SLACK, [episode(blocked, status=rb.NO_SOURCE, blocked=[(blocked['link'], 'Just a moment...')])]
+    )
 
     text = posted[0]['text']
     assert '生成を開始' not in text
@@ -1149,12 +1265,14 @@ def test_notification_with_only_blocked_articles(monkeypatch):
 
 
 def make_source_cli(box):
-    def fake_cli(args, retries=1):
+    def fake_cli(args, retries=1, input_text=None):
         box['calls'].append(args)
         if args[:2] == ['source', 'add']:
-            # URL投入は args[2] がURL、テキスト投入は本文なので --title（"記事名 | フィード名"）の記事名から引く
+            # URL投入は args[2] がURL、テキスト投入は '-'（本文は標準入力）なので、
+            # --title（"記事名 | フィード名"）の記事名から引く
             if '--type' in args:
                 title = next(a.split('=', 1)[1] for a in args if a.startswith('--title='))
+                box.setdefault('texts', []).append(input_text)
                 return {'source': {'id': box['ids'][title.rsplit(' | ', 1)[0]]}}
             return {'source': {'id': box['ids'][args[2]]}}
         if args[:2] == ['source', 'list']:
@@ -1164,10 +1282,6 @@ def make_source_cli(box):
         raise AssertionError(f'unexpected CLI call: {args}')
 
     return fake_cli
-
-
-def article(link, title='記事', feed_name='Example', **kw):
-    return {'title': title, 'link': link, 'feed_name': feed_name, **kw}
 
 
 def test_junk_sources_are_removed_and_reported(monkeypatch):
@@ -1182,8 +1296,9 @@ def test_junk_sources_are_removed_and_reported(monkeypatch):
     monkeypatch.setattr(rb, 'run_notebooklm_json', make_source_cli(box))
     monkeypatch.setattr(rb.subprocess, 'run', lambda *a, **k: None)  # source wait は常に成功扱い
 
-    audio_ok, blocked = rb.add_sources_and_wait('nb1', [article(u) for u in box['ids']])
+    audio_ok, blocked, failed = rb.add_sources_and_wait('nb1', [article(u) for u in box['ids']])
 
+    assert failed == []
     assert audio_ok == ['src-ok']  # 使えるソースが残っているので音声は生成する（-s に渡す ID）
     assert blocked == [('https://openai.example/b', 'Just a moment...')]
     # -y が無いと CI(TTY なし)で確認プロンプトが Abort になり、削除が成立しない
@@ -1211,7 +1326,7 @@ def test_all_junk_sources_skip_audio(monkeypatch):
     monkeypatch.setattr(rb, 'run_notebooklm_json', make_source_cli(box))
     monkeypatch.setattr(rb.subprocess, 'run', lambda *a, **k: None)
 
-    audio_ok, blocked = rb.add_sources_and_wait('nb1', [article(u) for u in box['ids']])
+    audio_ok, blocked, _failed = rb.add_sources_and_wait('nb1', [article(u) for u in box['ids']])
 
     assert audio_ok == []  # 中身のあるソースがゼロなら音声を生成しない
     assert len(blocked) == 1
@@ -1240,13 +1355,14 @@ def test_text_source_add_does_not_send_the_url(monkeypatch):
     monkeypatch.setattr(rb, 'run_notebooklm_json', make_source_cli(box))
     monkeypatch.setattr(rb.subprocess, 'run', lambda *a, **k: None)
 
-    audio_ok, blocked = rb.add_sources_and_wait('nb1', [TEXT_ARTICLE])
+    audio_ok, blocked, failed = rb.add_sources_and_wait('nb1', [TEXT_ARTICLE])
 
     add_call = next(c for c in box['calls'] if c[:2] == ['source', 'add'])
     assert '--type' in add_call and add_call[add_call.index('--type') + 1] == 'text'
-    assert add_call[2] != TEXT_ARTICLE['link']  # 位置引数は本文であってURLではない
-    assert add_call[2].startswith('# ')
-    assert audio_ok and blocked == []
+    # 本文は引数ではなく標準入力で渡す（引数は 128 KiB までで、失敗したときの通知にも載ってしまう）
+    assert add_call[2] == '-' and box['texts'][0].startswith('# ')
+    assert TEXT_ARTICLE['link'] not in ' '.join(add_call)
+    assert audio_ok and blocked == [] and failed == []
 
 
 def test_text_source_body_states_it_is_only_a_summary():
@@ -1276,9 +1392,10 @@ def test_text_source_is_exempt_from_junk_detection(monkeypatch):
     monkeypatch.setattr(rb, 'run_notebooklm_json', make_source_cli(box))
     monkeypatch.setattr(rb.subprocess, 'run', lambda *a, **k: None)
 
-    audio_ok, blocked = rb.add_sources_and_wait('nb1', [{**TEXT_ARTICLE, 'title': 'Just a moment in AI history'}])
+    history = {**TEXT_ARTICLE, 'title': 'Just a moment in AI history'}
+    audio_ok, blocked, failed = rb.add_sources_and_wait('nb1', [history])
 
-    assert blocked == []
+    assert blocked == [] and failed == []
     assert audio_ok
     assert not [c for c in box['calls'] if c[:2] == ['source', 'delete']]
 
@@ -1293,23 +1410,29 @@ def test_text_and_url_sources_mix_in_one_notebook(monkeypatch):
     monkeypatch.setattr(rb, 'run_notebooklm_json', make_source_cli(box))
     monkeypatch.setattr(rb.subprocess, 'run', lambda *a, **k: None)
 
-    audio_ok, blocked = rb.add_sources_and_wait('nb1', [article('https://good.example/a'), TEXT_ARTICLE])
+    articles = [article('https://good.example/a'), TEXT_ARTICLE]
+    audio_ok, blocked, failed = rb.add_sources_and_wait('nb1', articles)
 
     adds = [c for c in box['calls'] if c[:2] == ['source', 'add']]
     assert adds[0][2] == 'https://good.example/a' and '--type' not in adds[0]
     assert '--type' in adds[1]
-    assert audio_ok and blocked == []
+    assert audio_ok == ['src-url', 'src-text'] and blocked == [] and failed == []
+
+
+def add_args(art):
+    """記事 1 件を入れるときの `source add` の引数。"""
+    (unit,) = rb.source_units([art], 'AI')
+    return rb.source_add_args(unit, 'nb1')
 
 
 def test_title_starting_with_dash_is_not_parsed_as_an_option():
-    args = rb.source_add_args({**TEXT_ARTICLE, 'title': '--force とは何か'}, 'nb1')
-    assert '--title=--force とは何か | OpenAI' in args
+    assert '--title=--force とは何か | OpenAI' in add_args({**TEXT_ARTICLE, 'title': '--force とは何か'})
 
 
 def test_text_source_title_names_the_feed():
     """変更履歴の "2.1.283" だけではソース一覧で何の話か分からないので、フィード名を添える。"""
-    args = rb.source_add_args({**TEXT_ARTICLE, 'title': '2.1.283', 'feed_name': 'Claude Code Changelog'}, 'nb1')
-    assert '--title=2.1.283 | Claude Code Changelog' in args
+    changelog = {**TEXT_ARTICLE, 'title': '2.1.283', 'feed_name': 'Claude Code Changelog'}
+    assert '--title=2.1.283 | Claude Code Changelog' in add_args(changelog)
 
 
 # 変更履歴の RSS は 1 項目の全文を content:encoded で配信し、リンクは 1 枚のページの #アンカー。
@@ -1368,10 +1491,8 @@ def test_anchor_linked_description_counts_as_the_entry_body(feed_box):
     assert '記事の全文ではありません' not in rb.build_text_source(candidates[0])
 
 
-def test_notification_does_not_mark_feed_body_sources_as_summary_only(monkeypatch):
-    posted = []
-    monkeypatch.setattr(rb, '_post_webhook', lambda url, payload, label: posted.append(payload))
-    rb.send_notification('https://hooks.slack.com/x', [CHANGELOG_ARTICLE])
+def test_notification_does_not_mark_feed_body_sources_as_summary_only(posted):
+    rb.send_notification(SLACK, [episode(CHANGELOG_ARTICLE)])
 
     assert '要約のみ' not in posted[0]['text']
 
@@ -1450,14 +1571,12 @@ def test_validate_categories():
 def test_default_source_mode_is_url(feed_box):
     candidates, _, _ = rb.check_rss_feeds(CONFIG, {})
     assert candidates[0]['source_mode'] == 'url'
-    assert rb.source_add_args(candidates[0], 'nb1')[2] == candidates[0]['link']
+    assert add_args(candidates[0])[2] == candidates[0]['link']
 
 
-def test_notification_marks_summary_only_articles(monkeypatch):
+def test_notification_marks_summary_only_articles(posted):
     """要約しか入っていない記事は、Slack上でもそうと分かるようにする。"""
-    posted = []
-    monkeypatch.setattr(rb, '_post_webhook', lambda url, payload, label: posted.append(payload))
-    rb.send_notification('https://hooks.slack.com/x', [TEXT_ARTICLE, article('https://a.example/1', feed_name='F1')])
+    rb.send_notification(SLACK, [episode(TEXT_ARTICLE, article('https://a.example/1', feed_name='F1'))])
 
     text = posted[0]['text']
     assert 'OpenAI・要約のみ' in text
@@ -1473,23 +1592,18 @@ def test_generate_audio_passes_prompt_and_length(monkeypatch):
     assert args[-1] == '対談形式で' and '--length' in args and 'long' in args
 
 
-def test_notification_includes_notebook_link(monkeypatch):
+def test_notification_includes_notebook_link(posted):
     """通知からノートブックへ直接飛べる（命名規則からアプリ内で探させない）。"""
-    posted = []
-    monkeypatch.setattr(rb, '_post_webhook', lambda url, payload, label: posted.append(payload))
-    articles = [{'title': 'A', 'link': 'https://a.example/1', 'feed_name': 'F1', 'topic': 'AI'}]
-    notebooks = {'AI': ('Tech Radio AI 2026-09-25', 'nb-123')}
-    rb.send_notification('https://hooks.slack.com/x', articles, notebooks=notebooks)
+    rb.send_notification(
+        SLACK, [episode(article('https://a.example/1'), notebook=('Tech Radio AI 2026-09-25', 'nb-123'))]
+    )
     text = posted[0]['text']
     assert 'https://notebooklm.google.com/notebook/nb-123' in text and 'Tech Radio AI 2026-09-25' in text
     assert '開始したよ' in text
 
 
-def test_notification_does_not_claim_audio_started_when_it_did_not(monkeypatch):
-    posted = []
-    monkeypatch.setattr(rb, '_post_webhook', lambda url, payload, label: posted.append(payload))
-    articles = [{'title': 'A', 'link': 'https://a.example/1', 'feed_name': 'F1', 'topic': 'AI'}]
-    rb.send_notification('https://hooks.slack.com/x', articles, no_audio={'AI'})
+def test_notification_does_not_claim_audio_started_when_it_did_not(posted):
+    rb.send_notification(SLACK, [episode(article('https://a.example/1'), status=rb.AUDIO_FAILED)])
     text = posted[0]['text']
     assert '開始したよ' not in text and '音声は未生成' in text
 
@@ -1508,8 +1622,9 @@ def test_audio_failure_marks_articles_read_and_reports(monkeypatch):
     monkeypatch.setattr(rb, 'save_state', lambda state: None)
     monkeypatch.setattr(rb, 'check_rss_feeds', lambda config, state: ([art], [], []))
     monkeypatch.setattr(rb, 'check_watch_pages', lambda config, state, url: [])
-    monkeypatch.setattr(rb, 'get_or_create_notebook', lambda title: 'nb1')
-    monkeypatch.setattr(rb, 'add_sources_and_wait', lambda nb, arts: (['src-1'], []))
+    monkeypatch.setattr(rb, 'get_or_create_notebook', lambda title: ('nb1', True))
+    monkeypatch.setattr(rb, 'add_sources_and_wait', lambda nb, arts, topic: (['src-1'], [], []))
+    monkeypatch.setattr(rb, 'read_usage', dict)
     monkeypatch.setattr(sys, 'argv', ['radio_batch.py'])
     monkeypatch.setattr(rb, 'run_maintenance', lambda *a: None)
 
@@ -1519,7 +1634,7 @@ def test_audio_failure_marks_articles_read_and_reports(monkeypatch):
 
     monkeypatch.setattr(rb, 'generate_audio', fail)
     advanced = []
-    monkeypatch.setattr(rb, 'advance_state', lambda state, results, processed, now=None: advanced.extend(processed))
+    monkeypatch.setattr(rb, 'advance_state', lambda state, results, processed, **kw: advanced.extend(processed))
     posted = []
     monkeypatch.setattr(rb, '_post_webhook', lambda url, payload, label: posted.append(payload))
     monkeypatch.setenv('NOTIFY_WEBHOOK_URL', 'https://hooks.slack.com/x')
@@ -1800,9 +1915,10 @@ def test_add_sources_excludes_unready_and_junk_from_usable_ids(monkeypatch):
             raise subprocess.TimeoutExpired(cmd, 1)
 
     monkeypatch.setattr(rb.subprocess, 'run', wait)
-    usable, blocked = rb.add_sources_and_wait('nb1', [article(u) for u in box['ids']])
+    usable, blocked, failed = rb.add_sources_and_wait('nb1', [article(u) for u in box['ids']])
     assert usable == ['src-ok']
     assert blocked == [('https://openai.example/b', 'Just a moment...')]
+    assert [a['link'] for a, _reason in failed] == ['https://slow.example/c']  # 読み込めなかった記事は既読にしない
 
 
 def test_main_scopes_audio_to_this_runs_sources(monkeypatch):
@@ -1818,8 +1934,9 @@ def test_main_scopes_audio_to_this_runs_sources(monkeypatch):
     monkeypatch.setattr(rb, 'save_state', lambda state: None)
     monkeypatch.setattr(rb, 'check_rss_feeds', lambda config, state: ([art], [], []))
     monkeypatch.setattr(rb, 'check_watch_pages', lambda config, state, url: [])
-    monkeypatch.setattr(rb, 'get_or_create_notebook', lambda title: 'nb1')
-    monkeypatch.setattr(rb, 'add_sources_and_wait', lambda nb, arts: (['src-new'], []))
+    monkeypatch.setattr(rb, 'get_or_create_notebook', lambda title: ('nb1', True))
+    monkeypatch.setattr(rb, 'add_sources_and_wait', lambda nb, arts, topic: (['src-new'], [], []))
+    monkeypatch.setattr(rb, 'read_usage', dict)
     monkeypatch.setattr(rb, 'run_maintenance', lambda *a: None)
     monkeypatch.setattr(rb, 'advance_state', lambda *a, **k: None)
     monkeypatch.setattr(rb, '_post_webhook', lambda url, payload, label: None)

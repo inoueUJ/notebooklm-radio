@@ -20,9 +20,13 @@
           "url": { "type": "string", "format": "uri", "description": "RSS/Atom フィードの URL。type が sitemap なら sitemap.xml の URL。" },
           "type": { "type": "string", "enum": ["rss", "sitemap"], "default": "rss" },
           "prefix": { "type": "string", "description": "サイトマップのフィードでは必須。このプレフィックスで始まる URL だけを記事として扱います。既読の state のキーにも含まれるので、2 つのフィードがプレフィックスを変えて 1 つのサイトマップを共有できます。" },
-          "topic": { "type": "string", "description": "記事を入れる日ごとのノートブック。トピックごとに 1 日 1 冊のノートブックを使い、実行ごとに 1 本の Audio Overview を作ります。省略すると settings.default_topic になります。" },
-          "source_mode": { "type": "string", "enum": ["url", "text"], "default": "url", "description": "text: URL の代わりに、フィードの項目のテキストをテキストのソースとして投入します。ボット確認で NotebookLM の取得をブロックするホストと、1 つの長いページの #位置にリンクする changelog（URL で渡すと、NotebookLM は項目ごとにページ全体を取り込みます）のための設定です。フィードに本文があれば（content:encoded / Atom の content）ソースは本文の全文になり、なければ要約になって、そのことをソースに明記します。" },
+          "topic": { "type": "string", "description": "記事の分類。1 記事 1 本（episode: solo）でない記事は、実行のたびに、トピックごとに 1 本の Audio Overview にまとめます。関係のない話題は分けてください。省略すると settings.default_topic になります。" },
+          "episode": { "type": "string", "enum": ["digest", "solo"], "default": "digest", "description": "digest: 同じトピックの記事をまとめて 1 本の音声にします（短い更新が何件も出る changelog 向け）。solo: 1 記事で 1 本の音声にします（1 記事に十分な中身がある公式ブログ向け）。1 本に入れる記事が多いほど、話が混ざり、飛ばされ、足りない分を推測で埋めやすくなります。" },
+          "priority": { "type": "boolean", "default": false, "description": "true: 絶対に逃したくないフィード。limits.per_feed と limits.total で後回しにせず、solo の上限（limits.solo）を超えたときも先に選びます。並び順は feeds: の順なので、上に書くほど先に利用枠を使います。" },
+          "source_mode": { "type": "string", "enum": ["url", "text"], "default": "url", "description": "text: URL の代わりに、フィードの項目のテキストをテキストのソースとして投入します。ボット確認で NotebookLM の取得をブロックするホストと、1 つの長いページの #位置にリンクする changelog（URL で渡すと、NotebookLM は項目ごとにページ全体を取り込みます）のための設定です。フィードに本文があれば（content:encoded / Atom の content）ソースは本文の全文になり、なければ要約になって、そのことをソースに明記します。同じトピックに 2 件以上あれば、番号と出典の付いた 1 枚の原稿にまとめて投入します。" },
+          "full_text": { "type": "boolean", "default": false, "description": "source_mode: text のフィードで、<description> に要約ではなく全文が入っているときに true（形式だけでは見分けられません）。ソースと通知の「要約のみ」の印が外れます。" },
           "categories": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 }, "description": "これらの RSS/Atom のカテゴリのどれかが付いた項目だけを残します（大文字と小文字は区別しません）。例: 新製品と会社のニュースが混ざったフィードなら [\"Product\", \"Research\"]。ほかの項目は完全に無視します（候補にも、既読の state にも入りません）。サイトマップのフィードでは無視されます。" },
+          "exclude": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 }, "description": "題名か URL にこの語が入った記事を外します（大文字と小文字は区別しません）。categories と同じく、最初から無かったものとして扱います。サイトマップのフィードでも使えます。" },
           "mode": { "type": "string", "enum": ["backlog", "latest"], "default": "backlog", "description": "backlog: 未読の記事を古い順に処理し、あふれた分は次の回に持ち越します（何も捨てません）。latest: 最新の N 本（settings.limits.per_feed）だけを取り、残りはわざと既読にします。網羅より「今日の注目」が大事な、アグリゲータなどの流量の多いフィード向けです。サイトマップでは無視されます。" }
         },
         "if": { "properties": { "type": { "const": "sitemap" } }, "required": ["type"] },
@@ -76,12 +80,16 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "per_feed": { "type": "integer", "minimum": 1, "default": 3, "description": "1 回の実行で、フィードごとに扱う記事の数。" },
-            "total": { "type": "integer", "minimum": 1, "default": 15, "description": "1 回の実行で、すべてのフィードを合わせて扱う記事の数。ソースは 1 本ずつ順に待つので、上げるとジョブの 30 分の制限時間を食います。" }
+            "per_feed": { "type": "integer", "minimum": 1, "default": 3, "description": "1 回の実行で、フィードごとに扱う記事の数（episode: solo と priority: true のフィードには掛かりません）。" },
+            "total": { "type": "integer", "minimum": 1, "default": 15, "description": "1 回の実行で、まとめの音声（episode: digest）に入れる記事の数。すべてのフィードの合計です。" },
+            "solo": { "type": "integer", "minimum": 1, "default": 6, "description": "1 回の実行で作る「1 記事 1 本」の音声の数。超えた分は未読のまま次の回にまわし、通知に並べます。優先フィードを先に、その中では新しい記事から選びます。" }
           }
         },
         "user_agent": { "type": "string", "description": "フィードを取得するときに送る User-Agent。自分のリポジトリを指してください。" },
         "audio": { "$ref": "#/$defs/audio", "description": "Audio Overview の全体の設定。topics.<name>.audio が、トピックごとに上書きします。" },
+        "solo_audio": { "$ref": "#/$defs/audio", "description": "1 記事 1 本（episode: solo）の音声だけの上書き。audio と topics.<name>.audio の後に重ねます。まとめとは頼み方が違う（順に紹介するのではなく、その記事を掘り下げる）ので、prompt を分けられます。" },
+        "solo_summary": { "type": "string", "minLength": 1, "description": "1 記事 1 本の音声ごとに NotebookLM に聞く問い。答えの最初の 3 行を通知に載せます（例: 記事の要点を 3 文で）。書かなければ聞かず、記事の公式の説明文を載せます。" },
+        "audio_wait_minutes": { "type": "integer", "minimum": 0, "default": 0, "description": "音声の完成を待つ最大の分数。待てば「できた」と知らせ、途中で失敗した音声をその場で作り直し、音声の題名に番号と出どころを付けます。0 なら生成を開始したところで知らせて終わり、結果は次の回の最初に確かめます。待つあいだ、GitHub Actions の実行時間を使います。" },
         "cleanup": {
           "type": "object",
           "additionalProperties": false,
@@ -103,7 +111,8 @@
       "additionalProperties": false,
       "properties": {
         "format": { "type": "string", "enum": ["deep-dive", "brief", "critique", "debate"], "description": "会話の形式。NotebookLM の既定は deep-dive です。" },
-        "length": { "type": "string", "enum": ["short", "default", "long"] },
+        "length": { "type": "string", "enum": ["auto", "short", "default", "long"], "description": "auto: 材料の文字数から short / default / long を選びます。材料が少ないのに長い音声を頼むと、足りない分を一般論や推測で埋めるからです。文字数が分からなければ default になります。" },
+        "min_chars": { "type": "integer", "minimum": 0, "default": 0, "description": "材料がこの文字数に満たない回は音声を作らず、公式の文章をそのまま通知に載せます。URL で渡す記事のように文字数が分からないときは、音声を作ります。" },
         "prompt": { "type": "string", "description": "Audio Overview のカスタマイズに渡す、話し方や焦点の指示。`language` と同じ言語で書いてください。" },
         "language": { "type": "string", "description": "トピックごとの言語の上書き（topics.<name>.audio の中でだけ意味があります）。" },
         "scope": { "type": "string", "enum": ["run", "notebook"], "default": "run", "description": "run: この回に追加したソースだけから生成するので、1 日の 2 回目の回は、その回の記事だけを扱います。notebook: ノートブックのすべてのソースから生成します。" }

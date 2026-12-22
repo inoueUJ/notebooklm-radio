@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import html
 import json
 import os
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from urllib.parse import urldefrag, urlparse
 from xml.etree import ElementTree
@@ -33,6 +35,9 @@ MAX_ARTICLES_PER_FEED = 3
 # 1回の実行で処理する記事数の全体上限（settings.limits.total で上書き可）。
 # 記事ごとに source wait が直列で走るため、上げすぎると30分タイムアウトを圧迫する。
 MAX_ARTICLES_TOTAL = 15
+# 1回の実行で作る「1 記事 1 本」（feeds[].episode: solo）の上限（settings.limits.solo で上書き可）。
+# 普段は届かない。サイトの作り替えや障害明けで記事が一度に現れたときに、音声の利用枠を使い切らないための歯止め
+MAX_SOLO_EPISODES = 6
 # 処理済みとして覚えておく ID の数（透かしだけでは既読を判定できない記事の分は、これを超えても消さない）
 MAX_RECENT_IDS = 200
 # 透かしより前の日付で「後から」差し込まれる記事を拾うための振り返り幅。
@@ -46,11 +51,14 @@ NEVER_SCROLLS_OUT = 10**9
 # Slack に一覧だけ出す。朝に整理された最新情報を聞くためのラジオで、障害明けに 2 週間前のニュースを流して
 # いた（2026-09 前半、公開から放送まで中央値 14.5 日）ことへの対策。
 MAX_AGE_HOURS = None
-# 見送った記事の通知に並べる件数（障害明けは多くなるので先頭だけ）
-STALE_LIST_MAX = 10
+# 見送った記事・次の回にまわした記事を通知に並べる件数（障害明けは多くなるので先頭だけ）
+LIST_MAX = 10
 # sitemap で一度にこの件数（かつ全 URL の半分）を超えて未読になったら、記事が増えたのではなく
 # URL の形式が変わったとみなす（antigravity.google が 2026-09 に末尾の / を付け、全記事が新着に見えた）
 SITEMAP_REBASELINE_MIN = 5
+# sitemap から記事が全部消えたとき、置き場所が移っていないかを確かめるために開いてみる既読の記事の数
+MOVE_SAMPLES = 3
+NO_MATCHING_URL = 'prefix に一致するURLが0件'
 # フィードに見えている記事がこの件数以上あって全部未読なら、表示範囲から押し出された記事があるかもしれないと警告する
 # （2026-09 前半、GitHub Changelog は 10 件すべて未読のまま 30 回続き、152 件中 101 件を失っていた）
 WINDOW_WARN_MIN = 5
@@ -61,6 +69,21 @@ MAX_RUN_HISTORY = 30
 RECALL_TOPIC = 'Recall'
 # feed に topic が指定されていない場合の行き先ノートブック（settings.default_topic で上書き可）
 DEFAULT_TOPIC = 'AI'
+# 音声の完成を見届ける時間（settings.audio_wait_minutes）。0 なら「生成を開始した」ところで通知して終わる
+AUDIO_WAIT_MINUTES = 0
+AUDIO_POLL_SECONDS = 45
+# ソースとして取り込めなかった記事を、次の回以降に試し直す回数（この回数で諦めて通知する）
+MAX_SOURCE_TRIES = 3
+RETRIES_KEY = '_retries'
+# 完成を確かめられなかった番組。次の回の最初に状態を見て、失敗していれば作り直す
+OPEN_KEY = '_open_audio'
+OPEN_AUDIO_MAX_AGE = datetime.timedelta(hours=48)
+# 記事ページを自分で読みに行く上限（1 フィードあたり）。普段は 0〜7 件で、障害明けの歯止め
+MAX_PAGE_FETCHES = 30
+# NotebookLM が取り込めなかった記事を本文テキストで救うときの下限（これ未満は JavaScript 前提の空のページとみなす）
+RESCUE_MIN_CHARS = 500
+# 通知に載せる要点（settings.solo_summary の答え）の行数。長く答えてきても、ここで切る
+SUMMARY_MAX_LINES = 3
 
 # feed の source_mode。既定は 'url'（記事URLを渡して NotebookLM に取得させる）。
 # 'text' は記事URLを渡さず、RSSの配信内容をこちら側でMarkdown化して投入するモード。
@@ -98,7 +121,8 @@ def apply_settings_overrides(config):
     テストは各関数を直接呼ぶ（main を通らない）ので、既定値がそのまま使われる。
     上書き対象を増やしたら config.schema.json と config.yaml のコメントも更新すること。
     """
-    global LOCAL_TZ, DEFAULT_TOPIC, MAX_ARTICLES_PER_FEED, MAX_ARTICLES_TOTAL, USER_AGENT, MAX_AGE_HOURS
+    global LOCAL_TZ, DEFAULT_TOPIC, MAX_ARTICLES_PER_FEED, MAX_ARTICLES_TOTAL, MAX_SOLO_EPISODES
+    global USER_AGENT, MAX_AGE_HOURS, AUDIO_WAIT_MINUTES
     settings = (config or {}).get('settings') or {}
     if settings.get('timezone'):
         LOCAL_TZ = ZoneInfo(settings['timezone'])
@@ -106,8 +130,10 @@ def apply_settings_overrides(config):
     limits = settings.get('limits') or {}
     MAX_ARTICLES_PER_FEED = int(limits.get('per_feed', MAX_ARTICLES_PER_FEED))
     MAX_ARTICLES_TOTAL = int(limits.get('total', MAX_ARTICLES_TOTAL))
+    MAX_SOLO_EPISODES = int(limits.get('solo', MAX_SOLO_EPISODES))
     USER_AGENT = settings.get('user_agent', USER_AGENT)
     MAX_AGE_HOURS = settings.get('max_age_hours', MAX_AGE_HOURS)
+    AUDIO_WAIT_MINUTES = settings.get('audio_wait_minutes', AUDIO_WAIT_MINUTES)
 
 
 class ConfigError(ValueError):
@@ -117,7 +143,20 @@ class ConfigError(ValueError):
 # config.yaml で受け付けるキー。config.schema.json（ビルダー用の型定義）と同じ規則。
 TOP_KEYS = {'feeds', 'topics', 'watch', 'settings', 'weekly_check'}
 WEEKLY_CHECK_KEYS = {'recall', 'recall_query'}
-FEED_KEYS = {'name', 'url', 'type', 'prefix', 'topic', 'source_mode', 'mode', 'categories'}
+FEED_KEYS = {
+    'name',
+    'url',
+    'type',
+    'prefix',
+    'topic',
+    'episode',
+    'priority',
+    'source_mode',
+    'full_text',
+    'mode',
+    'categories',
+    'exclude',
+}
 TOPIC_KEYS = {'audio'}
 WATCH_KEYS = {'name', 'url', 'prefix', 'keywords'}
 SETTINGS_KEYS = {
@@ -128,17 +167,23 @@ SETTINGS_KEYS = {
     'limits',
     'user_agent',
     'audio',
+    'solo_audio',
+    'solo_summary',
+    'audio_wait_minutes',
     'cleanup',
     'stale_feed_days',
     'max_age_hours',
 }
-LIMITS_KEYS = {'per_feed', 'total'}
-AUDIO_KEYS = {'length', 'format', 'prompt', 'scope', 'language'}
+LIMITS_KEYS = {'per_feed', 'total', 'solo'}
+AUDIO_KEYS = {'length', 'format', 'prompt', 'scope', 'language', 'min_chars'}
 CLEANUP_KEYS = {'enabled', 'retention_days', 'dry_run', 'legacy_title_formats'}
 FEED_TYPES = {'rss', 'sitemap'}
 SOURCE_MODES = {'url', TEXT_SOURCE_MODE}
 FEED_MODES = {'backlog', 'latest'}
-AUDIO_LENGTHS = {'short', 'default', 'long'}
+EPISODE_KINDS = {'digest', 'solo'}
+CLI_AUDIO_LENGTHS = {'short', 'default', 'long'}
+# auto は材料の量から CLI の 3 つのどれかを選ぶ（audio_length_for）
+AUDIO_LENGTHS = CLI_AUDIO_LENGTHS | {'auto'}
 AUDIO_FORMATS = {'deep-dive', 'brief', 'critique', 'debate'}
 AUDIO_SCOPES = {'run', 'notebook'}
 
@@ -147,7 +192,7 @@ def _validate_audio(audio, where, errors):
     if audio is None:
         return
     if not isinstance(audio, dict):
-        errors.append(f"{where}: マッピング（length / format / prompt / scope / language）である必要がある")
+        errors.append(f"{where}: マッピング（{' / '.join(sorted(AUDIO_KEYS))}）である必要がある")
         return
     for key in sorted(set(audio) - AUDIO_KEYS):
         errors.append(f"{where}: 不明なキー `{key}`")
@@ -157,10 +202,16 @@ def _validate_audio(audio, where, errors):
     for key in ('prompt', 'language'):
         if key in audio and not isinstance(audio[key], str):
             errors.append(f"{where}.{key}: 文字列である必要がある")
+    if 'min_chars' in audio and not _non_negative_int(audio['min_chars']):
+        errors.append(f"{where}.min_chars: 0 以上の整数（文字数）")
 
 
 def _positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _non_negative_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def validate_config(config):
@@ -224,6 +275,17 @@ def validate_config(config):
                 errors.append(f"{where}: `categories` は RSS のカテゴリ名（文字列）のリスト")
             elif ftype == 'sitemap':
                 warnings.append(f"{where}: `categories` は sitemap 型では無視される（sitemap にカテゴリは無い）")
+        if 'exclude' in feed:
+            words = feed['exclude']
+            if not isinstance(words, list) or not words or not all(isinstance(w, str) and w.strip() for w in words):
+                errors.append(f"{where}: `exclude` は、題名か URL に含まれていたら外す語（文字列）のリスト")
+        if feed.get('episode', 'digest') not in EPISODE_KINDS:
+            errors.append(f"{where}: `episode` は {sorted(EPISODE_KINDS)} のいずれか（実際: {feed['episode']!r}）")
+        for key in ('priority', 'full_text'):
+            if key in feed and not isinstance(feed[key], bool):
+                errors.append(f"{where}: `{key}` は true / false")
+        if feed.get('full_text') and feed.get('source_mode') != TEXT_SOURCE_MODE:
+            warnings.append(f"{where}: `full_text` は `source_mode: text` のときしか使われない")
         if isinstance(feed.get('url'), str):
             key = f"sitemap:{feed['url']}:{feed.get('prefix')}" if ftype == 'sitemap' else feed['url']
             if key in seen_keys:
@@ -288,10 +350,14 @@ def validate_config(config):
                 errors.append(
                     f"settings.notebook_title_format: 使えるのは {{date}} と {{topic}} だけ（{{{placeholder}}} は不明）"
                 )
-        if '{topic}' not in title_format and len(feed_topics) > 1:
+        # 1 日 1 冊にまとめるのは正しい使い方（音声は番組ごとに自分の記事だけから作る）。困るのは、
+        # ノートブック全体から音声を作る設定と組み合わせたとき
+        audio = settings.get('audio')
+        whole_notebook = isinstance(audio, dict) and audio.get('scope') == 'notebook'
+        if '{topic}' not in title_format and len(feed_topics) > 1 and whole_notebook:
             warnings.append(
-                'settings.notebook_title_format に {topic} が無いので、全トピックが同じノートブックに入り、'
-                'トピックの数だけ音声が生成される'
+                'settings.notebook_title_format に {topic} が無く、settings.audio.scope が notebook なので、'
+                'どのトピックの音声にも、その日の全トピックの記事が入る'
             )
     if 'timezone' in settings:
         try:
@@ -302,13 +368,19 @@ def validate_config(config):
         errors.append('settings.language: 文字列である必要がある（例: ja）')
     limits = settings.get('limits') or {}
     if not isinstance(limits, dict):
-        errors.append('settings.limits: マッピング（per_feed / total）である必要がある')
+        errors.append('settings.limits: マッピング（per_feed / total / solo）である必要がある')
     else:
         unknown(limits.keys(), LIMITS_KEYS, 'settings.limits')
         for key in LIMITS_KEYS & set(limits):
             if not _positive_int(limits[key]):
                 errors.append(f"settings.limits.{key}: 1 以上の整数")
     _validate_audio(settings.get('audio'), 'settings.audio', errors)
+    _validate_audio(settings.get('solo_audio'), 'settings.solo_audio', errors)
+    summary = settings.get('solo_summary')
+    if 'solo_summary' in settings and not (isinstance(summary, str) and summary.strip()):
+        errors.append('settings.solo_summary: 空でない文字列（記事の要点を聞く問い）')
+    if 'audio_wait_minutes' in settings and not _non_negative_int(settings['audio_wait_minutes']):
+        errors.append('settings.audio_wait_minutes: 0 以上の整数（分）')
     cleanup = settings.get('cleanup') or {}
     if not isinstance(cleanup, dict):
         errors.append('settings.cleanup: マッピングである必要がある')
@@ -380,14 +452,20 @@ def _iter_strings(obj):
             yield from _iter_strings(v)
 
 
-def run_notebooklm_json(args, retries=1):
-    """notebooklm CLI を叩いて JSON を返す。retries>1 は冪等な操作にのみ使うこと。"""
+def run_notebooklm_json(args, retries=1, input_text=None):
+    """notebooklm CLI を叩いて JSON を返す。retries>1 は冪等な操作にのみ使うこと。
+
+    input_text は標準入力で渡す本文（`source add -`）。引数で渡すと Linux の 1 引数 128 KiB の上限に当たるし、
+    失敗したときの通知はコマンドを載せるので、原稿の全文が Slack に出てしまう。
+    """
     cmd = ['notebooklm'] + args + ['--json']
     # notebooklm login 等で取得した credentials (NOTEBOOKLM_AUTH_JSON) は環境変数として引き継がれます
     last_error = None
     for attempt in range(1, retries + 1):
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=NOTEBOOKLM_TIMEOUT)
+            result = subprocess.run(
+                cmd, input=input_text, capture_output=True, encoding='utf-8', check=True, timeout=NOTEBOOKLM_TIMEOUT
+            )
             return json.loads(result.stdout)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
             last_error = e
@@ -418,12 +496,19 @@ AUTH_EXPIRED_MARKERS = ('Authentication expired or invalid', 'CSRF token not fou
 
 
 AUDIO_FAILED_NOTE = (
-    '記事はノートブックに入ったが、音声の生成を開始できなかった。記事は既読にしてある'
-    '（再実行しても同じ URL を二重投入するだけなので）。NotebookLM アプリから手動で生成できる。'
-    'code が rate_limited なら 1 日の生成上限（無料 3 本 / Plus 6 本 / Pro 20 本）に当たっている。'
+    '記事はノートブックに入ったが、音声を作れなかった。記事は既読にしてあり、音声だけを次の回に自動で作り直す'
+    '（48 時間たっても作れなければあきらめる）。急ぐなら NotebookLM アプリから手動で生成できる。'
+    'code が rate_limited なら、NotebookLM の利用枠（5 時間ごとと週ごと）を使い切っている。'
 )
 
 NOTEBOOK_URL_BASE = 'https://notebooklm.google.com/notebook/'
+
+
+def _is_rate_limited(e):
+    """利用枠の使い切りで失敗したか（CLI の code は版によって大文字・小文字の両方がある）。"""
+    if not isinstance(e, subprocess.CalledProcessError):
+        return False
+    return 'rate_limited' in (_cli_error_envelope(e.stdout) or '').lower()
 
 
 def _cli_error_envelope(stdout):
@@ -468,24 +553,92 @@ def describe_failure(e):
 
 
 def get_or_create_notebook(title):
+    """(ノートブックの ID, この実行で作ったか) を返す。"""
     print(f"Listing notebooks to find '{title}'...")
     notebooks_data = run_notebooklm_json(['list'], retries=3)
     for nb in notebooks_data.get('notebooks', []):
         if nb.get('title') == title:
             print(f"Found existing notebook: '{title}' (ID: {nb['id']})")
-            return nb['id']
+            return nb['id'], False
 
     print(f"Notebook '{title}' not found. Creating new one...")
     res = run_notebooklm_json(['create', title])
-    return res['notebook']['id']
+    return res['notebook']['id'], True
 
 
 def strip_html(text):
-    """RSSの配信文からタグを落としてプレーンテキストにする。"""
-    text = re.sub(r'<(script|style)[^>]*>.*?</\1>', '', text, flags=re.S | re.I)
-    text = re.sub(r'<br\s*/?>|</p\s*>|</div\s*>|</li\s*>', '\n', text, flags=re.I)
+    """RSSの配信文や記事ページからタグを落としてプレーンテキストにする。"""
+    text = re.sub(r'<(script|style|svg|nav|footer|button|noscript)\b[^>]*>.*?</\1>', '', text, flags=re.S | re.I)
+    text = re.sub(r'<br\s*/?>|</(?:p|div|li|h[1-6]|tr|pre|blockquote|section)\s*>', '\n', text, flags=re.I)
+    text = re.sub(r'</t[dh]\s*>', ' ', text, flags=re.I)
     text = re.sub(r'<[^>]+>', '', text)
-    return re.sub(r'\n{3,}', '\n\n', html.unescape(text)).strip()
+    text = re.sub(r'[ \t]+', ' ', html.unescape(text))
+    return re.sub(r'\s*\n\s*\n\s*', '\n\n', text).strip()
+
+
+def _page_meta(page, key):
+    """<meta property="og:title" content="..."> の中身。属性の順序と引用符はサイトによって違う。"""
+    for tag in re.findall(r'<meta\s[^>]*>', page, flags=re.I):
+        attrs = {
+            name.lower(): double or single
+            for name, double, single in re.findall(r"""([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""", tag)
+        }
+        if key in (attrs.get('property'), attrs.get('name')):
+            return html.unescape(attrs.get('content', '')).strip()
+    return ''
+
+
+def fetch_page(url):
+    """記事ページを自分で読み、題名・説明・公開時刻・本文を返す。読めなければ None。
+
+    使い道は 3 つ: sitemap には URL しか無いので本当の題名と公開日を補う / 本文の量から音声の長さを決める /
+    NotebookLM が URL を取り込めなかったときに、本文をテキストで渡して救う。
+    名乗る User-Agent はフィードの取得と同じで、ブラウザのふりはしない。断られたら（403 など）あきらめる。
+    """
+    try:
+        response = httpx.get(url, timeout=FEED_TIMEOUT, follow_redirects=True, headers={'User-Agent': USER_AGENT})
+        if response.status_code >= 400:
+            print(f"Note: could not read {url} (HTTP {response.status_code}).")
+            return None
+        page = response.text
+    except Exception as e:
+        print(f"Note: could not read {url} ({type(e).__name__}).")
+        return None
+
+    heading = re.search(r'<title[^>]*>(.*?)</title>', page, flags=re.S | re.I)
+    title = ' '.join((_page_meta(page, 'og:title') or (strip_html(heading.group(1)) if heading else '')).split())
+    if JUNK_TITLE_RE.search(title):
+        return None
+    published = None
+    try:
+        stamp = datetime.datetime.fromisoformat(_page_meta(page, 'article:published_time').replace('Z', '+00:00'))
+        published = stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+    except ValueError:
+        pass  # 載せていないサイトもある
+    # 本文は <main>、無ければ <article>。どちらも無いページは、ナビや一覧を本文と取り違えるので空にする
+    body = re.search(r'<(main|article)\b[^>]*>(.*)</\1>', page, flags=re.S | re.I)
+    return {
+        'title': title,
+        'description': _page_meta(page, 'og:description'),
+        'published': published,
+        'text': strip_html(body.group(2)) if body else '',
+    }
+
+
+def enrich_from_page(article, from_sitemap):
+    """記事ページから、題名・説明・公開日・本文を補う。読めなければ何も変えずに False を返す。"""
+    page = fetch_page(article['link'])
+    if not page:
+        return False
+    article['description'] = page['description']
+    article['page_text'] = page['text']
+    if from_sitemap:
+        # sitemap の題名は URL の末尾から作った仮のもの。lastmod は「更新日」なので公開日で置き換える
+        # （sitemap の既読は URL の集合で判定するので、時刻を変えても既読には影響しない）
+        article['title'] = page['title'] or article['title']
+        article['slug_title'] = not page['title']
+        article['ts'] = page['published'] or article['ts']
+    return True
 
 
 def entry_summary(entry):
@@ -530,11 +683,16 @@ def build_text_source(article):
     （本文か、要約だけか、タイトルだけか）を本文の先頭に必ず書く。
     """
     summary = article.get('summary') or ''
-    ts = article.get('ts')
-    published = ts.astimezone(LOCAL_TZ).strftime('%Y-%m-%d') if ts else '不明'
     reason = '記事ページをURLのまま取り込むと中身が正しく入らない配信元のため、'
 
-    if summary and article.get('has_content'):
+    if article.get('source_mode') != TEXT_SOURCE_MODE:
+        # URL で渡すはずの記事を、こちらで読めたページの本文で救う場合（rescue_unit）
+        note = (
+            '記事ページを NotebookLM が URL のまま取り込めなかったため、ページの本文を取り出して収録しています。'
+            '図・表・動画の中身は含まれません。'
+        )
+        body = f"## 記事の本文（ページから取り出したもの）\n\n{article['page_text']}"
+    elif summary and article.get('has_content'):
         # 変更履歴のRSS（1項目の全文が content:encoded に入っている）など
         note = (
             f'{reason}公式フィードが配信している本文をそのまま収録しています。'
@@ -554,104 +712,185 @@ def build_text_source(article):
         f"> ここに書かれていない内容を推測で補わず、詳細は「未確認」として扱ってください。\n\n"
         f"- 出典: {article['feed_name']}\n"
         f"- URL: {article['link']}\n"
-        f"- 公開日: {published}\n\n"
+        f"- 公開日: {_published_date(article)}\n\n"
         f"{body}\n"
     )
 
 
-def source_add_args(article, notebook_id):
-    """`notebooklm source add` の引数を組み立てる。"""
-    if article.get('source_mode') != TEXT_SOURCE_MODE:
-        return ['source', 'add', article['link'], '--notebook', notebook_id]
-    # --title=... の形にするのは、記事タイトルが '-' で始まってもオプション扱いされないため。
+def _published_date(article):
+    ts = article.get('ts')
+    return ts.astimezone(LOCAL_TZ).strftime('%Y-%m-%d') if ts else '不明'
+
+
+def build_digest_source(articles, title):
+    """テキストで入れる複数の記事を、番号と出典の付いた 1 枚の原稿にまとめる。
+
+    1 件ずつ別のソースにすると、NotebookLM は順番も境目も自分で決める。短い変更履歴が 10 件を超えると、
+    別の製品の話が混ざる・何件も飛ばす・足りないところを一般論で埋める、が起きやすい。1 枚の原稿に番号順で
+    並べ、項目ごとに「どこまで読めているか」を書いておけば、上から 1 件ずつ紹介するよう頼める。
+    """
+    parts = [
+        f"# {title}\n\n"
+        f"> ⚠️ 公式フィードが配信している範囲だけを {len(articles)} 項目に並べた原稿です。収録範囲が「要約のみ」"
+        "「題名のみ」の項目は、**記事の全文ではありません。**\n"
+        "> 項目どうしは別々の記事です。内容を混ぜたり、関連づけたりしないでください。\n"
+        "> ここに書かれていない内容を推測で補わず、詳細は「未確認」として扱ってください。"
+    ]
+    for number, article in enumerate(articles, 1):
+        summary = article.get('summary') or ''
+        extent = '題名のみ' if not summary else '公式フィードの本文' if article.get('has_content') else '要約のみ'
+        parts.append(
+            f"## {number}. {article['title']}（{article['feed_name']}）\n\n"
+            f"- URL: {article['link']}\n"
+            f"- 公開日: {_published_date(article)}\n"
+            f"- 収録範囲: {extent}\n\n"
+            f"{summary or '（題名以外の情報は配信されていません）'}"
+        )
+    return '\n\n---\n\n'.join(parts) + '\n'
+
+
+def source_units(articles, topic):
+    """記事を、ノートブックに入れるソースの単位に分ける。
+
+    URL で渡す記事は 1 件で 1 ソース。テキストで渡す記事は、2 件以上あれば 1 枚の原稿にまとめる。
+    返すのは {'articles', 'url', 'title', 'text'} の一覧で、url か (title, text) のどちらかが入る。
+    """
+    texts = [a for a in articles if a.get('source_mode') == TEXT_SOURCE_MODE]
+    units = [
+        {'articles': [a], 'url': a['link'], 'title': None, 'text': None}
+        for a in articles
+        if a.get('source_mode') != TEXT_SOURCE_MODE
+    ]
+    if len(texts) == 1:
+        units.append(_text_unit(texts[0]))
+    elif texts:
+        title = f"{topic} まとめ（{len(texts)} 件）"
+        units.append({'articles': texts, 'url': None, 'title': title, 'text': build_digest_source(texts, title)})
+    return units
+
+
+def _text_unit(article):
     # フィード名を添えるのは、変更履歴の "2.1.283" のようなタイトルだけでは何の話か分からないから
     # （URL投入のソースも "記事名 | サイト名" の形になるので揃う）
-    return [
-        'source',
-        'add',
-        build_text_source(article),
-        '--type',
-        'text',
-        f"--title={article['title']} | {article['feed_name']}",
-        '--notebook',
-        notebook_id,
-    ]
+    title = f"{article['title']} | {article['feed_name']}"
+    return {'articles': [article], 'url': None, 'title': title, 'text': build_text_source(article)}
 
 
-def add_sources_and_wait(notebook_id, articles):
-    """ソースを追加して読み込みを待つ。(使えるソース ID の一覧, 取り込めなかった [(url, title)]) を返す。
+def rescue_unit(article):
+    """NotebookLM が取り込めなかった URL の記事を、こちらで読めたページの本文に差し替える。読めなければ None。"""
+    if 'page_text' not in article:
+        enrich_from_page(article, from_sitemap=False)
+    if len(article.get('page_text') or '') < RESCUE_MIN_CHARS:
+        return None
+    return _text_unit(article)
 
-    一覧が空なら音声を生成しない。ID を返すのは `generate audio -s` で「この回に入れた記事だけ」から
-    音声を作るため（夕方の回が朝の記事を再放送しない）。
 
-    1件の失敗でバッチ全体を止めない。1件も追加できなかった場合のみ例外を投げる。
-    add が成功しても、サイトのボット対策ページを掴まされていることがある
-    (タイトルが "Just a moment..." 等)。中身がないので削除し、呼び出し元に報告する。
+def source_add_args(unit, notebook_id):
+    """`notebooklm source add` の引数を組み立てる。テキストの本文は引数に載せず、標準入力（`-`）で渡す。"""
+    if unit['url']:
+        return ['source', 'add', unit['url'], '--notebook', notebook_id]
+    # --title=... の形にするのは、記事タイトルが '-' で始まってもオプション扱いされないため。
+    return ['source', 'add', '-', '--type', 'text', f"--title={unit['title']}", '--notebook', notebook_id]
+
+
+def add_source(notebook_id, unit):
+    print(f"Adding source: {unit['url'] or unit['title']}")
+    return run_notebooklm_json(source_add_args(unit, notebook_id), input_text=unit['text'])['source']['id']
+
+
+def wait_for_source(notebook_id, source_id):
+    print(f"Waiting for source to be ready: {source_id}")
+    try:
+        subprocess.run(
+            ['notebooklm', 'source', 'wait', source_id, '--notebook', notebook_id],
+            check=True,
+            timeout=SOURCE_WAIT_TIMEOUT,
+        )
+        return True
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        print(f"Warning: Source {source_id} did not become ready: {type(e).__name__}")
+        return False
+
+
+def add_sources_and_wait(notebook_id, articles, topic=None):
+    """ソースを追加して読み込みを待つ。(使えるソース ID, 取り込めないと確定した [(url, title)], 失敗した [(記事, 理由)])。
+
+    使える ID を返すのは `generate audio -s` で「この番組に入れた記事だけ」から音声を作るため。空なら音声は作らない。
+    1 件の失敗で全体を止めない。NotebookLM が URL を取り込めなかった記事は、こちらでページを読めれば本文を
+    テキストで入れ直す。それもだめなら「失敗」として返し、呼び出し元は未読のまま次の回に試し直す
+    （2026-12 まで、失敗した記事も「流した」扱いで既読にしていて、2 か月で 4 件が黙って消えていた）。
+
+    add が成功しても、サイトのボット対策ページを掴まされていることがある (タイトルが "Just a moment..." 等)。
+    中身がないので削除して報告する。こちらは何度試しても同じなので、既読にしてよい。
     """
-    source_ids = {}  # url -> source_id
-    fetched_ids = {}  # うち NotebookLM にURLを取得させたもの。ボット対策ページ判定の対象
-    failed_urls = []
-    for article in articles:
-        url = article['link']
-        is_text = article.get('source_mode') == TEXT_SOURCE_MODE
+    added, failed = [], []
+    for unit in source_units(articles, topic or DEFAULT_TOPIC):
         try:
-            print(f"Adding {'text ' if is_text else ''}source: {url}")
-            res = run_notebooklm_json(source_add_args(article, notebook_id))
-            source_ids[url] = res['source']['id']
-            if not is_text:
-                fetched_ids[url] = res['source']['id']
+            added.append((unit, add_source(notebook_id, unit)))
         except Exception as e:
-            print(f"Warning: Failed to add source {url}: {redact(e)}")
-            failed_urls.append(url)
+            print(f"Warning: Failed to add source {unit['url'] or unit['title']}: {redact(e)}")
+            failed += [(a, failure_reason(e)) for a in unit['articles']]
 
-    if not source_ids:
-        raise RuntimeError(f"All sources failed to add: {failed_urls}")
-
-    if failed_urls:
-        print(f"Note: {len(failed_urls)} source(s) failed, continuing with {len(source_ids)} source(s).")
-
-    # 読み込み待ちも個別に失敗を許容する（add と同じ方針）
-    ready_ids = []
-    for sid in source_ids.values():
-        print(f"Waiting for source to be ready: {sid}")
-        try:
-            subprocess.run(
-                ['notebooklm', 'source', 'wait', sid, '--notebook', notebook_id],
-                check=True,
-                timeout=SOURCE_WAIT_TIMEOUT,
-            )
-            ready_ids.append(sid)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            print(f"Warning: Source {sid} did not become ready: {type(e).__name__}")
-
-    if not ready_ids:
-        raise RuntimeError('No source became ready; skipping audio generation.')
+    ready = []
+    for unit, sid in added:
+        if wait_for_source(notebook_id, sid):
+            ready.append((unit, sid))
+        else:
+            failed += [(a, 'NotebookLM の読み込みが終わらなかった') for a in unit['articles']]
 
     # 判定はURL投入分だけ。テキスト投入分はフェッチャーを通っていないので構造上
     # ボット対策ページになり得ず、こちらが付けたタイトルを誤検知するだけになる。
-    blocked = remove_junk_sources(notebook_id, fetched_ids)
-    junk_ids = {fetched_ids[url] for url, _title in blocked if url in fetched_ids}
-    usable_ids = [sid for sid in ready_ids if sid not in junk_ids]
-    print(f"{len(ready_ids)}/{len(source_ids)} source(s) ready, {len(blocked)} junk removed, {len(usable_ids)} usable.")
-    # 全部ボット対策ページだった場合は空を返し、音声を生成しない（古いソースだけで空回りさせない）
-    return usable_ids, blocked
+    fetched = [(unit['articles'][0], sid) for unit, sid in added if unit['url']]
+    titles = source_titles(notebook_id) if fetched else {}
+    blocked = remove_junk_sources(notebook_id, {a['link']: sid for a, sid in fetched}, titles)
+    junk_urls = {url for url, _title in blocked}
+    failed = [(a, reason) for a, reason in failed if a['link'] not in junk_urls]
+    usable = [sid for unit, sid in ready if unit['url'] not in junk_urls]
+    for article, sid in fetched:
+        if article.get('slug_title') and article['link'] not in junk_urls and titles.get(sid):
+            article['title'] = titles[sid]  # こちらでページを読めなかった sitemap の記事。NotebookLM が付けた題名を使う
+
+    lost = [a for a in articles if a['link'] in junk_urls or any(a is f for f, _reason in failed)]
+    for article in lost:
+        unit = None if article.get('source_mode') == TEXT_SOURCE_MODE else rescue_unit(article)
+        if not unit:
+            continue
+        try:
+            sid = add_source(notebook_id, unit)
+        except Exception as e:
+            print(f"Warning: Failed to add the page text of {article['link']}: {redact(e)}")
+            continue
+        if wait_for_source(notebook_id, sid):
+            print(f"Rescued {article['link']} with the text of the page.")
+            usable.append(sid)
+            blocked = [(url, title) for url, title in blocked if url != article['link']]
+            failed = [(a, reason) for a, reason in failed if a is not article]
+
+    print(f"{len(usable)} source(s) usable, {len(blocked)} blocked, {len(failed)} article(s) to retry.")
+    return usable, blocked, failed
 
 
-def remove_junk_sources(notebook_id, source_ids):
-    """ボット対策ページを掴んだソースを検出して削除し、[(url, title)] を返す。
+def failure_reason(e):
+    """記事の一覧に添える 1 行の理由。CLI の code と message だけを使い、生の出力は載せない。"""
+    detail = _cli_error_envelope(e.stdout) if isinstance(e, subprocess.CalledProcessError) else None
+    return redact(detail or type(e).__name__).splitlines()[0][:200]
 
-    検出に失敗しても本体は止めない。見逃しはラジオの質の問題であって配信は壊れないので、
-    警告ログにとどめて続行する。
-    """
-    if not source_ids:
-        return []
+
+def source_titles(notebook_id):
+    """{ソース ID: NotebookLM が付けた題名}。読めなければ空（判定を見送るだけで、本体は止めない）。"""
     try:
         listing = run_notebooklm_json(['source', 'list', '--notebook', notebook_id], retries=2)
     except Exception as e:
         print(f"Warning: source list failed; skipping junk detection: {redact(e)}")
-        return []
+        return {}
+    return {s.get('id'): s.get('title') or '' for s in listing.get('sources', [])}
 
-    titles = {s.get('id'): s.get('title') or '' for s in listing.get('sources', [])}
+
+def remove_junk_sources(notebook_id, source_ids, titles):
+    """ボット対策ページを掴んだソースを題名で見分けて削除し、[(url, title)] を返す。
+
+    見逃しはラジオの質の問題であって配信は壊れないので、消せなくても警告ログにとどめて続行する。
+    """
     blocked = []
     for url, sid in source_ids.items():
         title = titles.get(sid, '')
@@ -668,25 +907,43 @@ def remove_junk_sources(notebook_id, source_ids):
     return blocked
 
 
-def audio_settings_for(config, topic):
-    """音声設定を topics.<topic>.audio → settings.audio → 既定 の順で解決する。
+def audio_settings_for(config, topic, solo=False):
+    """音声設定を (solo_audio →) topics.<topic>.audio → settings.audio → 既定 の順で解決する。
 
     language だけは settings.language が全体の既定（topics.<topic>.audio.language で上書き可）。
     トピックごとに format（deep-dive / brief / critique / debate）やプロンプトを変えるための入口。
+    1 記事 1 本の番組は、まとめの番組とは頼み方が違う（順に紹介ではなく、その記事を掘り下げる）ので、
+    settings.solo_audio があれば最後に上書きする。
     """
     settings = config.get('settings') or {}
     merged = {'language': settings.get('language', 'ja')}
     merged.update(settings.get('audio') or {})
     topic_cfg = (config.get('topics') or {}).get(topic) or {}
     merged.update(topic_cfg.get('audio') or {})
+    if solo:
+        merged.update(settings.get('solo_audio') or {})
     return merged
+
+
+def audio_length_for(length, chars):
+    """`length: auto` を、材料の文字数から CLI の short / default / long に直す。
+
+    材料が少ないのに長い音声を頼むと、足りない分を一般論や推測で埋める。文字数が分からなければ default。
+    境目は英文の目安で、short が 500 語まで、long が 3,300 語から（2026-12 の実測で、Claude のブログの
+    多くが default、モデル発表のページが long になる）。
+    """
+    if length != 'auto':
+        return length
+    if chars is None:
+        return 'default'
+    return 'short' if chars < 3_000 else 'default' if chars < 20_000 else 'long'
 
 
 def generate_audio(notebook_id, language='ja', prompt=None, length=None, fmt=None, source_ids=None):
     print(f"Triggering audio generation (language: {language}, format: {fmt or 'default'})...")
     # --no-wait のため、これは「生成の開始」であって「完了」ではない。
     # --json 付き(run_notebooklm_json)で呼ぶのは、失敗時に CLI の封筒(code/message)を通知に
-    # 載せるため。日次の生成上限に当たると rate_limited で失敗するが、exit code だけでは分からない。
+    # 載せるため。利用枠を使い切ると rate_limited で失敗するが、exit code だけでは分からない。
     args = ['generate', 'audio', '--no-wait', '--notebook', notebook_id, '--language', language]
     if fmt:
         args += ['--format', fmt]
@@ -697,10 +954,323 @@ def generate_audio(notebook_id, language='ja', prompt=None, length=None, fmt=Non
         args += ['-s', sid]
     if prompt:
         args.append(prompt)
-    result = run_notebooklm_json(args)
+    try:
+        result = run_notebooklm_json(args)
+    except subprocess.CalledProcessError as e:
+        if not _is_rate_limited(e):
+            raise
+        # 利用枠は 5 時間ごとに戻る。--later で「枠が空いてから作る」予約に切り替える（時刻は NotebookLM が決める）
+        print('The usage limit is reached; asking NotebookLM to generate it later.')
+        try:
+            result = run_notebooklm_json(['generate', 'audio', '--later', *args[2:]])
+        except subprocess.CalledProcessError as later_error:
+            raise e from later_error
     # 標準出力を捕捉したので、ログには要点だけ残す
     print(f"Audio generation {result.get('status', 'triggered')} (task: {result.get('task_id')})")
     return result
+
+
+def summarize_source(notebook_id, source_id, question, fresh):
+    """1 本の記事の要点を NotebookLM に聞き、行の一覧で返す。聞けなくても番組は作るので、空を返すだけ。
+
+    fresh は「この実行で作ったノートブックか」。--new は前の会話を消してから聞くので、記事どうしの話が
+    混ざらない代わりに、人が同じノートブックで始めた会話も消してしまう。自分で作った直後だけ使う。
+    """
+    args = ['ask', '--notebook', notebook_id, '-s', source_id]
+    if fresh:
+        args += ['--new', '-y']
+    try:
+        answer = run_notebooklm_json([*args, question]).get('answer') or ''
+    except Exception as e:
+        print(f"Warning: could not summarize {source_id}: {failure_reason(e)}")
+        return []
+    answer = re.sub(r'\s*\[\d+(?:\s*[,\-–]\s*\d+)*\]', '', answer).replace('**', '')  # 引用番号 [1] と太字の記号を外す
+    lines = [re.sub(r'^\s*(?:[-*・•]|\d+[.)])\s*', '', line).strip() for line in answer.splitlines()]
+    return [line[:300] for line in lines if line][:SUMMARY_MAX_LINES]
+
+
+# ---------------------------------------------------------------------------
+# 番組（音声 1 本）の計画と制作
+#
+# 1 本に記事を詰め込むほど、NotebookLM は話を混ぜ、飛ばし、足りない分を推測で埋める。
+# 1 記事に十分な中身があるフィード（公式ブログなど）は `episode: solo` で 1 記事 1 本にし、
+# 短い更新が毎日何件も出るフィード（変更履歴など）は、トピックごとに 1 枚の原稿へまとめて 1 本にする。
+# ---------------------------------------------------------------------------
+
+# 番組の状態
+STARTED = 'started'  # 生成を開始した。完成はまだ確かめていない
+COMPLETED = 'completed'
+SCHEDULED = 'scheduled'  # 利用枠を使い切っていたので、枠が空いてから NotebookLM が作る
+TEXT_ONLY = 'text_only'  # 材料が短すぎるので音声にせず、公式の文章を通知に載せる
+NO_SOURCE = 'no_source'  # 取り込めた記事が 1 件も無い
+AUDIO_FAILED = 'audio_failed'  # ソースは入ったが音声を作れなかった。次の回に音声だけ作り直す
+NOT_PREPARED = 'not_prepared'  # ノートブックを用意できなかった。記事は未読のまま次の回に持ち越す
+
+# state に残す記事の項目（作り直した番組を通知に載せるのに要る分だけ）
+OPEN_ARTICLE_KEYS = ('title', 'link', 'feed_name', 'topic', 'source_mode', 'has_content')
+
+
+@dataclass
+class Episode:
+    """音声 1 本分。"""
+
+    topic: str
+    articles: list
+    solo: bool = False
+    number: int = 0  # 同じ日のノートブックの中での通し番号。通知と音声の題名をこれで対応させる
+    notebook_title: str = ''
+    notebook_id: str = ''
+    source_ids: list = field(default_factory=list)
+    chars: int | None = None  # 材料の文字数（分からなければ None）
+    task_id: str | None = None
+    status: str = NOT_PREPARED
+    error: Exception | None = None
+    summary: list = field(default_factory=list)  # 要点（1 記事 1 本の番組だけ）
+    blocked: list = field(default_factory=list)  # [(url, title)]
+    failed: list = field(default_factory=list)  # [(記事, 理由)]
+    at: str = ''  # 最初に作ろうとした時刻
+    carried: bool = False  # 前の回に作れず、音声だけを作り直す番組か
+    retried: bool = False  # この回のうちに、失敗した音声の作り直しを頼んだか
+
+    @property
+    def name(self):
+        return self.articles[0]['feed_name'] if self.solo else f'{self.topic} まとめ'
+
+    @property
+    def included(self):
+        """実際に取り込めた記事。取り込めなかった分は、通知の別の枠で知らせる。"""
+        left = {url for url, _title in self.blocked} | {a['link'] for a, _reason in self.failed}
+        return [a for a in self.articles if a['link'] not in left]
+
+    def to_state(self):
+        saved = {k: getattr(self, k) for k in ('topic', 'solo', 'notebook_title', 'notebook_id', 'source_ids')}
+        saved |= {'chars': self.chars, 'task_id': self.task_id, 'at': self.at}
+        saved['articles'] = [{k: a[k] for k in OPEN_ARTICLE_KEYS if k in a} for a in self.articles]
+        return saved
+
+
+def plan_episodes(articles, first_number=1):
+    """選んだ記事を番組に分ける。並びは config.yaml の feeds: の順で、上にあるフィードほど先に利用枠を使う。"""
+    episodes, digests = [], {}
+    for article in sorted(articles, key=lambda a: (a.get('_order', 0), a.get('ts') or EPOCH)):
+        topic = article.get('topic', DEFAULT_TOPIC)
+        if article.get('solo'):
+            episodes.append(Episode(topic, [article], solo=True))
+        elif topic in digests:
+            digests[topic].articles.append(article)
+        else:
+            digests[topic] = Episode(topic, [article])
+            episodes.append(digests[topic])
+    for number, episode in enumerate(episodes, first_number):
+        episode.number = number
+        episode.chars = material_chars(episode.articles)
+    return episodes
+
+
+def material_chars(articles):
+    """音声の材料になる文字数。1 件でも分からない記事（中身を見ずに URL を渡すもの）があれば None。"""
+    sizes = [
+        len(a.get('summary') or '') if a.get('source_mode') == TEXT_SOURCE_MODE else len(a.get('page_text') or '')
+        for a in articles
+    ]
+    if any(not n and a.get('source_mode') != TEXT_SOURCE_MODE for n, a in zip(sizes, articles, strict=True)):
+        return None
+    return sum(sizes)
+
+
+def produce_episode(config, episode, notebooks):
+    """ソースを入れて音声の生成を始める。失敗は episode に書き残し、ほかの番組を止めない。
+
+    notebooks は {題名: (ID, この実行で作ったか) か例外}。同じノートブックを何度も探さず、開けないと分かった
+    ノートブックの番組はすぐ諦める（認証切れのとき、番組の数だけ待ち時間と通知を増やさない）。
+    """
+    title = notebook_title_for(config, topic=episode.topic)
+    episode.notebook_title = title
+    try:
+        if title not in notebooks:
+            try:
+                notebooks[title] = get_or_create_notebook(title)
+            except Exception as e:
+                notebooks[title] = e
+        if isinstance(notebooks[title], Exception):
+            raise notebooks[title]
+        episode.notebook_id, created = notebooks[title]
+        episode.source_ids, episode.blocked, episode.failed = add_sources_and_wait(
+            episode.notebook_id, episode.articles, episode.topic
+        )
+    except Exception as e:
+        # 片方の番組が失敗しても、もう片方のラジオは配信する
+        print(f"Error preparing '{episode.name}': {redact(e)}", file=sys.stderr)
+        episode.status, episode.error = NOT_PREPARED, e
+        return
+
+    if not episode.source_ids:
+        print(f"[{episode.name}] No usable sources; skipping audio generation.")
+        episode.status = NO_SOURCE
+        return
+    settings = config.get('settings') or {}
+    min_chars = audio_settings_for(config, episode.topic, episode.solo).get('min_chars') or 0
+    if episode.chars is not None and episode.chars < min_chars:
+        # 数行の要約から何分もの会話を作らせると、ほとんどが推測になる
+        print(f"[{episode.name}] Only {episode.chars} characters of material; showing the text instead of audio.")
+        episode.status = TEXT_ONLY
+        return
+    start_audio(config, episode)
+    if episode.solo and settings.get('solo_summary'):
+        episode.summary = summarize_source(
+            episode.notebook_id, episode.source_ids[0], settings['solo_summary'], fresh=created
+        )
+
+
+def start_audio(config, episode):
+    """音声の生成を始める。作れなくてもソースは入っているので、記事は既読にし、音声だけを次の回に作り直す。
+
+    記事を未読のまま残すと、次の回に同じ URL をもう一度入れて重複するだけになる。
+    """
+    audio = audio_settings_for(config, episode.topic, episode.solo)
+    try:
+        result = generate_audio(
+            episode.notebook_id,
+            language=audio['language'],
+            prompt=audio.get('prompt'),
+            length=audio_length_for(audio.get('length'), episode.chars),
+            fmt=audio.get('format'),
+            # scope: run（既定）= この番組に入れた記事だけで 1 本。同じ日の別の回や別の番組の記事を混ぜない
+            source_ids=episode.source_ids if episode.solo or audio.get('scope', 'run') == 'run' else None,
+        )
+    except Exception as e:
+        print(f"[{episode.name}] Audio generation failed: {redact(e)}", file=sys.stderr)
+        episode.status, episode.error, episode.task_id = AUDIO_FAILED, e, None
+        return
+    episode.task_id = (result or {}).get('task_id')
+    episode.status = SCHEDULED if (result or {}).get('status') == 'scheduled' else STARTED
+
+
+def audio_artifacts(notebook_id):
+    """{音声の ID: {'status', 'title', ...}}。読めなければ None（「失敗した」とは区別する）。"""
+    try:
+        listing = run_notebooklm_json(['artifact', 'list', '--type', 'audio', '--notebook', notebook_id])
+    except Exception as e:
+        print(f"Warning: could not read the audio list: {failure_reason(e)}")
+        return None
+    return {a.get('id'): a for a in listing.get('artifacts', [])}
+
+
+def wait_for_audio(episodes, minutes):
+    """音声の完成を見届ける。失敗した音声は 1 度だけ作り直させ、完成したら番号と出どころの分かる題名を付ける。
+
+    時間切れになった番組は「作成中」のまま残し、次の回の最初に確かめる（reopen_episodes）。
+    """
+    waiting = [e for e in episodes if e.status == STARTED and e.task_id]
+    deadline = time.monotonic() + minutes * 60
+    while waiting and time.monotonic() < deadline:
+        time.sleep(AUDIO_POLL_SECONDS)
+        for notebook_id in dict.fromkeys(e.notebook_id for e in waiting):
+            artifacts = audio_artifacts(notebook_id) or {}
+            for episode in [e for e in waiting if e.notebook_id == notebook_id]:
+                artifact = artifacts.get(episode.task_id) or {}
+                if artifact.get('status') == 'completed':
+                    episode.status = COMPLETED
+                    name_audio(episode, artifact.get('title') or '')
+                elif artifact.get('status') == 'failed' and not episode.retried:
+                    retry_audio(episode)
+                elif artifact.get('status') == 'failed':
+                    episode.status, episode.task_id = AUDIO_FAILED, None
+                    episode.error = RuntimeError('音声の生成が 2 回続けて途中で失敗した')
+        waiting = [e for e in waiting if e.status == STARTED]
+    print('Audio: ' + ', '.join(f'{n} {status}' for status, n in Counter(e.status for e in episodes).items()))
+
+
+def retry_audio(episode):
+    print(f"[{episode.name}] The audio failed to render; retrying once.")
+    episode.retried = True
+    try:
+        result = run_notebooklm_json(['artifact', 'retry', episode.task_id, '--notebook', episode.notebook_id])
+        episode.task_id = result.get('task_id') or episode.task_id
+    except Exception as e:
+        episode.status, episode.error, episode.task_id = AUDIO_FAILED, e, None
+
+
+def name_audio(episode, title):
+    """音声の題名に、通知と同じ番号と出どころを付ける。1 冊に何本も並ぶので、題名だけでは選べない。"""
+    prefix = f'{episode.number}. {episode.name}' if episode.number else episode.name
+    if title.startswith(prefix):
+        return
+    args = ['artifact', 'rename', episode.task_id, f'{prefix}｜{title}'.rstrip('｜'), '--notebook', episode.notebook_id]
+    try:
+        run_notebooklm_json(args)
+    except Exception as e:
+        print(f"Warning: could not rename the audio of '{episode.name}': {failure_reason(e)}")
+
+
+def reopen_episodes(state, now):
+    """前の回までに完成を確かめられなかった番組を調べ、音声を作り直すものを返す。(作り直す番組, あきらめた番組の名前)
+
+    まだ作成中のもの（利用枠の予約待ちを含む）は、state に残して次の回にまた見る。
+    """
+    keep, redo, given_up = [], [], []
+    listings = {}
+    for saved in state.get(OPEN_KEY) or []:
+        fields = {k: v for k, v in saved.items() if k in Episode.__dataclass_fields__}
+        episode = Episode(**fields, carried=True)
+        if episode.task_id:
+            if episode.notebook_id not in listings:
+                listings[episode.notebook_id] = audio_artifacts(episode.notebook_id) or {}
+            status = (listings[episode.notebook_id].get(episode.task_id) or {}).get('status')
+            if status == 'completed':
+                continue
+        expired = now - datetime.datetime.fromisoformat(episode.at) > OPEN_AUDIO_MAX_AGE
+        if episode.task_id and status != 'failed':
+            # 一覧に出ないことは失敗の証拠にならない（作りはじめは出ないことがある）。期限までは待つ
+            keep += [] if expired else [saved]
+        elif expired:
+            given_up.append(episode.name)
+        else:
+            episode.task_id = None
+            redo.append(episode)
+    state[OPEN_KEY] = keep
+    return redo, given_up
+
+
+def count_source_failures(state, failed, now):
+    """取り込めなかった記事を日ごとに数え、別々の日に MAX_SOURCE_TRIES 回失敗した記事（あきらめる分）を返す。
+
+    同じ日のやり直しは 1 回と数える。NotebookLM の数時間の不調で、記事をあきらめてしまわないため。
+    """
+    today = now.astimezone(LOCAL_TZ).date().isoformat()
+    before = state.get(RETRIES_KEY) or {}
+    counts = {a['link']: sorted({*before.get(a['link'], []), today}) for a, _reason in failed}
+    given_up = [a for a, _reason in failed if len(counts[a['link']]) >= MAX_SOURCE_TRIES]
+    for article in given_up:
+        del counts[article['link']]
+    # 今回失敗しなかった記事の記録は消える（取り込めたか、フィードから消えた）
+    state[RETRIES_KEY] = counts
+    return given_up
+
+
+def episode_errors(episodes):
+    """{説明文: [ノートブック名]}。同じ原因（認証切れなど）で何本も失敗したときに、1 通にまとめるため。"""
+    errors = {}
+    for episode in episodes:
+        if episode.error:
+            note = f'{AUDIO_FAILED_NOTE}\n\n' if episode.status == AUDIO_FAILED else ''
+            errors.setdefault(note + describe_failure(episode.error), []).append(episode.notebook_title)
+    return errors
+
+
+def message_id(message):
+    """同じ日に同じ失敗を知らせたかを見分ける印。state には文面ではなくこれだけを残す。"""
+    return hashlib.sha256(message.encode()).hexdigest()[:12]
+
+
+def read_usage():
+    """利用枠の使用率（%）。例: {'five_hour': 63.2, 'weekly': 12.0}。読めなければ空で、番組づくりには影響させない。"""
+    try:
+        windows = run_notebooklm_json(['usage']).get('windows') or []
+        return {w['kind']: round(w['used_percent'], 1) for w in windows}
+    except Exception as e:
+        print(f"Note: could not read the usage limits: {failure_reason(e)}")
+        return {}
 
 
 def _post_webhook(webhook_url, payload, label):
@@ -712,97 +1282,161 @@ def _post_webhook(webhook_url, payload, label):
         print(f"Failed to send {label.lower()}: {redact(e)}")
 
 
-def send_notification(webhook_url, new_articles, blocked=None, notebooks=None, no_audio=None):
-    """新着一覧を通知する。
+def post_text(webhook_url, text, label):
+    """文章を Slack / Discord の形で送る。長ければ行の切れ目で何通かに分ける。
 
-    notebooks: {topic: (title, notebook_id)}。見出しにノートブック名とリンクを載せる
-    （無いと、アプリで命名規則からノートブックを探すことになる）。
-    no_audio: 音声の生成を開始できなかった/しなかったトピックの集合。「開始した」と嘘をつかない。
+    Discord は 1 通 2,000 字を超えると受け付けず、Slack は 4,000 字を超えると途中で切れて見える。
+    """
+    is_discord = 'discord.com' in webhook_url
+    limit = 1900 if is_discord else 3800
+    chunk = ''
+    for line in text.split('\n'):
+        line = line[:limit]
+        if chunk and len(chunk) + 1 + len(line) > limit:
+            _post_webhook(webhook_url, {'content': chunk} if is_discord else {'text': chunk}, label)
+            chunk = line
+        else:
+            chunk = f'{chunk}\n{line}' if chunk else line
+    _post_webhook(webhook_url, {'content': chunk} if is_discord else {'text': chunk}, label)
+
+
+def article_line(article, is_discord, bullet='・'):
+    """記事 1 件の行。出典を辿れるように、必ずリンクを付ける。"""
+    # テキスト投入のうち要約しか入っていない分は、ラジオの情報量が違うので明示する
+    # （本文を配信しているフィードは印を付けない）
+    summary_only = article.get('source_mode') == TEXT_SOURCE_MODE and not article.get('has_content')
+    origin = f"（{article['feed_name']}{'・要約のみ' if summary_only else ''}）"
+    if is_discord:
+        return f"{bullet}{article['title']}{origin}\n  {article['link']}"
+    # Slack のリンク記法を壊す文字は実体参照にする（"Use <Image> ..." のような題名がある）
+    title = article['title'].replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    return f"{bullet}<{article['link']}|{title}>{origin}"
+
+
+STATUS_NOTES = {
+    STARTED: '',
+    COMPLETED: '',
+    SCHEDULED: '（音声は、利用枠が空いてから自動で作られるよ）',
+    TEXT_ONLY: '（短い更新だけなので音声は作らず、公式の文章をそのまま載せるね）',
+    NO_SOURCE: '（音声は未生成）',
+    AUDIO_FAILED: '（音声は未生成。次の回に自動で作り直すよ）',
+}
+
+
+def episode_block(episode, is_discord, numbered, waited, notebook=''):
+    """番組 1 本分の行。1 記事 1 本なら題名と要点、まとめなら記事の一覧を並べる。"""
+    note = '（音声は作成中）' if waited and episode.status == STARTED else STATUS_NOTES.get(episode.status, '')
+    if episode.carried:
+        note = f'（前の回に作れなかった分）{note}'
+    number = f'{episode.number}. ' if numbered and episode.number else ''
+    articles = episode.included
+    if episode.solo:
+        points = episode.summary or [articles[0].get('description') or '']
+        lines = [article_line(articles[0], is_discord, number or '・') + note]
+        lines += [f'　　{point}' for point in points if point]
+        return '\n'.join([notebook, *lines] if notebook else lines)
+    lines = [f'{number}《{episode.topic}》{note}' + (f' {notebook}' if notebook else '')]
+    for article in articles:
+        lines.append(article_line(article, is_discord))
+        if episode.status == TEXT_ONLY and article.get('summary'):
+            lines.append(f"　　{article['summary']}")
+    return '\n'.join(lines)
+
+
+def headline(episodes):
+    """通知の 1 行目。何が出て、ラジオが何本できたか。できていないものを「できた」と言わない。"""
+    aired = [a for e in episodes if not e.carried for a in e.included]
+    if aired:
+        # どのフィード（企業）から新着があったかを集計
+        sources = '、'.join(dict.fromkeys(a['feed_name'] for a in aired))  # 順序を保ったユニーク化
+        first = f'🎙️ {sources} が新しい記事出してたよ（{len(aired)}件）'
+    else:
+        first = '🎙️ 新しい記事はなかったけど、前の回に作れなかったラジオを作り直したよ'
+    count = Counter(e.status for e in episodes)
+    if count[COMPLETED]:
+        rest = f'（あと {count[STARTED]} 本は作成中）' if count[STARTED] else ''
+        return f'{first}\nラジオが {count[COMPLETED]} 本できたよ〜{rest}'
+    if count[STARTED]:
+        return f'{first}\nラジオの生成を開始したよ〜' + (f'（{count[STARTED]}本）' if count[STARTED] > 1 else '')
+    if count[SCHEDULED]:
+        return f'{first}\n今日の利用枠がいっぱいだったから、ラジオは枠が空いてから自動で作られるよ'
+    if count[TEXT_ONLY] == len(episodes):
+        return f'{first}\n短い更新だけだったから、今回のラジオはおやすみ〜'
+    return f'{first}\nラジオの生成は開始できなかったよ（理由は下の注記か別の通知を見てね）'
+
+
+def send_notification(webhook_url, episodes, waiting=(), given_up=(), waited=False, told=()):
+    """この回の番組と、流せなかった記事を知らせる。
+
+    waiting: 1 回の上限を超えて次の回にまわした記事。given_up: 何日も取り込めず、あきらめて既読にした記事。
+    waited: 音声の完成を待ったか。待っていなければ、作成中のものを「開始した」とだけ言う。
+    told: ノートブックを用意できなかった前の回に、題名とリンクだけ知らせてある記事の URL（繰り返さない）。
     """
     if not webhook_url:
         print("No notification Webhook URL configured. (NOTIFY_WEBHOOK_URL is empty)")
         return
+    is_discord = 'discord.com' in webhook_url
 
-    is_discord = "discord.com" in webhook_url
-    notebooks = notebooks or {}
-    no_audio = no_audio or set()
+    def notebook_link(episode):
+        url = f'{NOTEBOOK_URL_BASE}{episode.notebook_id}'
+        return f'{episode.notebook_title}\n  {url}' if is_discord else f'<{url}|{episode.notebook_title}>'
 
-    # 参照元URLも載せる（後から出典を辿れるように）
-    def fmt(art):
-        # テキスト投入のうち要約しか入っていない分は、ラジオの情報量が違うので明示する
-        # （本文を配信しているフィードは印を付けない）
-        summary_only = art.get('source_mode') == TEXT_SOURCE_MODE and not art.get('has_content')
-        note = '・要約のみ' if summary_only else ''
-        if is_discord:
-            return f"・{art['title']}（{art['feed_name']}{note}）\n  {art['link']}"
-        return f"・<{art['link']}|{art['title']}>（{art['feed_name']}{note}）"
+    shown = [e for e in episodes if e.status != NOT_PREPARED and e.included]
+    blocks = []
+    for episode in shown:
+        siblings = [e for e in shown if e.notebook_id == episode.notebook_id]
+        # ノートブックへのリンクが無いと、アプリで命名規則から探すことになる。同じノートブックの番組が続くなら
+        # リンクは最初の 1 本の上にだけ置き、番号で音声と対応させる
+        first = episode is siblings[0] and bool(episode.notebook_id)
+        own = notebook_link(episode) if first and len(siblings) == 1 else ''
+        if first and len(siblings) > 1:
+            blocks.append(notebook_link(episode))
+        blocks.append(episode_block(episode, is_discord, len(siblings) > 1, waited, own))
 
-    # トピック(=ノートブック)ごとに見出しを付ける。topic なしの記事は見出しなしでそのまま並べる
-    by_topic = {}
-    for art in new_articles:
-        by_topic.setdefault(art.get('topic'), []).append(art)
-    sections = []
-    for topic, arts in by_topic.items():
-        lines = "\n".join(fmt(a) for a in arts)
-        header = f"《{topic}》" if topic else ''
-        if topic in notebooks:
-            title, notebook_id = notebooks[topic]
-            url = f"{NOTEBOOK_URL_BASE}{notebook_id}"
-            header += f" {title}\n  {url}" if is_discord else f" <{url}|{title}>"
-        if topic in no_audio:
-            header += "（音声は未生成）"
-        sections.append(f"{header}\n{lines}" if header else lines)
-
-    parts = []
-    if new_articles:
-        # どのフィード（企業）から新着があったかを集計
-        feed_names = list(dict.fromkeys([art['feed_name'] for art in new_articles]))  # 順序を保ったユニーク化
-        sources = "、".join(feed_names)
-        started = [t for t in by_topic if t not in no_audio]
-        status = (
-            "ラジオの生成を開始したよ〜"
-            if started
-            else "ラジオの生成は開始できなかったよ（理由は下の注記か別の通知を見てね）"
+    parts = [headline(shown), *blocks] if shown else []
+    unmade = [a for e in episodes if e.status == NOT_PREPARED for a in e.articles if a['link'] not in told]
+    if unmade:
+        # ラジオにできなくても、何が出たかは読めるようにする（認証切れの朝に、発表まで見逃さないため）
+        lines = '\n'.join(
+            article_line(a, is_discord) + (f"\n　　{a['description']}" if a.get('description') else '') for a in unmade
         )
-        parts.append(f"🎙️ {sources} が新しい記事出してたよ（{len(new_articles)}件）\n{status}")
-        parts.extend(sections)
+        parts.append(f'📰 ラジオは作れなかったけど、新着はこれだよ（{len(unmade)}件）\n{lines}')
+    if waiting:
+        lines = '\n'.join(article_line(a, is_discord) for a in waiting[:LIST_MAX])
+        more = f'\n…ほか {len(waiting) - LIST_MAX} 件' if len(waiting) > LIST_MAX else ''
+        parts.append(f'📥 1 回の上限を超えたから、次の回にまわしたよ（{len(waiting)}件）\n{lines}{more}')
+    blocked = [url for e in episodes for url, _title in e.blocked]
     if blocked:
-        blocked_lines = "\n".join(f"・{url}" for url, _title in blocked)
-        parts.append(f"⚠️ 以下はサイトのボット対策で本文を取り込めなかったから、ラジオには入ってないよ\n{blocked_lines}")
-    if not parts:
-        return
-
-    text = "\n".join(parts)
-    payload = {"content": text} if is_discord else {"text": text}
-    _post_webhook(webhook_url, payload, 'Notification')
+        lines = '\n'.join(f'・{url}' for url in blocked)
+        parts.append(f'⚠️ 以下はサイトのボット対策で本文を取り込めなかったから、ラジオには入ってないよ\n{lines}')
+    failed = [(a, reason) for e in episodes for a, reason in e.failed if not any(a is g for g in given_up)]
+    if failed:
+        lines = '\n'.join(f'{article_line(a, is_discord)}\n　　{reason}' for a, reason in failed)
+        parts.append(f'⚠️ 以下は取り込みに失敗したよ。未読のまま残して、次の回に自動で試し直すね\n{lines}')
+    if given_up:
+        lines = '\n'.join(article_line(a, is_discord) for a in given_up)
+        parts.append(f'🙅 {MAX_SOURCE_TRIES} 日続けて取り込めなかったから、あきらめて既読にしたよ\n{lines}')
+    if parts:
+        post_text(webhook_url, '\n'.join(parts), 'Notification')
 
 
 def send_no_news_notification(webhook_url):
     """新着ゼロでも一報入れる。沈黙が「新着なし」なのか「故障」なのか区別できるように。"""
-    if not webhook_url:
-        return
-    is_discord = "discord.com" in webhook_url
-    text = "😪 今回は新着なしだったよ。ラジオはおやすみ〜"
-    _post_webhook(webhook_url, {"content": text} if is_discord else {"text": text}, 'No-news notification')
+    if webhook_url:
+        post_text(webhook_url, '😪 今回は新着なしだったよ。ラジオはおやすみ〜', 'No-news notification')
 
 
 def send_maintenance_warning(webhook_url, text):
     """メンテナンス（cleanup 等）の失敗。フィード取得の問題とは別の見出しで出す。"""
-    if not webhook_url:
-        return
-    is_discord = "discord.com" in webhook_url
-    _post_webhook(webhook_url, {"content": text} if is_discord else {"text": text}, 'Maintenance warning')
+    if webhook_url:
+        post_text(webhook_url, text, 'Maintenance warning')
 
 
 def send_feed_warning(webhook_url, warnings):
     if not webhook_url or not warnings:
         return
-
-    is_discord = "discord.com" in webhook_url
     lines = "\n".join(f"・{name}: {reason}" for name, reason in warnings)
-    text = f"⚠️ フィードに問題があるよ\n{lines}"
-    payload = {"content": text} if is_discord else {"text": text}
-    _post_webhook(webhook_url, payload, 'Feed warning')
+    post_text(webhook_url, f"⚠️ フィードに問題があるよ\n{lines}", 'Feed warning')
 
 
 def send_stale_notification(webhook_url, articles):
@@ -813,18 +1447,15 @@ def send_stale_notification(webhook_url, articles):
     if not webhook_url or not articles:
         return
     unique = list({a['link']: a for a in sorted(articles, key=lambda a: a['ts'] or EPOCH, reverse=True)}.values())
-    shown = unique[:STALE_LIST_MAX]
+    shown = unique[:LIST_MAX]
     is_discord = 'discord.com' in webhook_url
-    if is_discord:
-        lines = '\n'.join(f"・{a['title']}（{a['feed_name']}）\n  {a['link']}" for a in shown)
-    else:
-        lines = '\n'.join(f"・<{a['link']}|{a['title']}>（{a['feed_name']}）" for a in shown)
+    lines = '\n'.join(article_line(a, is_discord) for a in shown)
     more = f"\n…ほか {len(unique) - len(shown)} 件" if len(unique) > len(shown) else ''
     text = (
         f"⏭ 公開から {MAX_AGE_HOURS} 時間以上たっていたので、ラジオには入れずに既読にしたよ（{len(unique)}件）\n"
         f"{lines}{more}"
     )
-    _post_webhook(webhook_url, {'content': text} if is_discord else {'text': text}, 'Stale notification')
+    post_text(webhook_url, text, 'Stale notification')
 
 
 def send_error_notification(webhook_url, error_message, notebook_title=None):
@@ -968,8 +1599,7 @@ def cleanup_old_notebooks(config, webhook_url, now=None):
             text = f"🧹 {retention_days}日より古いラジオ {len(deleted)}件を削除したよ\n{lines}"
         if failed:
             text += '\n⚠️ 削除に失敗:\n' + '\n'.join(f"・{t}" for t in failed)
-        is_discord = 'discord.com' in webhook_url
-        _post_webhook(webhook_url, {'content': text} if is_discord else {'text': text}, 'Cleanup notification')
+        post_text(webhook_url, text, 'Cleanup notification')
 
 
 def check_stale_feeds(config, state, webhook_url, now=None):
@@ -993,8 +1623,7 @@ def check_stale_feeds(config, state, webhook_url, now=None):
         return
     lines = '\n'.join(f"・{name}: {age}日間新着なし" for name, age in stale)
     text = f"🩺 月次ヘルスチェック: 長期間新着のないフィードがあるよ（配信停止やサイト構造の変化かも）\n{lines}"
-    is_discord = 'discord.com' in webhook_url
-    _post_webhook(webhook_url, {'content': text} if is_discord else {'text': text}, 'Stale feed notification')
+    post_text(webhook_url, text, 'Stale feed notification')
 
 
 def run_maintenance(config, state, webhook_url):
@@ -1032,7 +1661,7 @@ def send_watch_notification(webhook_url, name, updates):
     else:
         lines = '\n'.join(f"・[{kind}] <{art['link']}|{art['title']}>" for art, kind in updates)
     text = f"📌 {name} のページが更新されたよ（{len(updates)}件）\n{lines}"
-    _post_webhook(webhook_url, {'content': text} if is_discord else {'text': text}, 'Watch notification')
+    post_text(webhook_url, text, 'Watch notification')
 
 
 def check_watch_pages(config, state, webhook_url):
@@ -1182,8 +1811,50 @@ def fetch_sitemap_feed(url, prefix):
         entries.append(entry)
 
     if not entries:
-        return None, f"prefix に一致するURLが0件: {prefix}"
+        return None, f"{NO_MATCHING_URL}: {prefix}"
     return SimpleNamespace(entries=entries), None
+
+
+def find_moved_prefix(prefix, seen):
+    """sitemap から記事が消えたとき、既読の記事の転送先から新しい置き場所（prefix）を探す。無ければ None。
+
+    2026-10 に claude.com の /blog/ が /resources/articles/ へ、anthropic.com の /engineering/ が /research/ へ
+    移り、2 つのフィードが 1 か月近く何も流さなかった（26 本）。どちらも古い記事の URL は新しい場所へ転送して
+    いたので、人がしていた「古い記事を開いて転送先を見る」をここでやる。2 件以上が同じ場所を指したときだけ信じる。
+    """
+    found = Counter()
+    for url in sorted(u for u in seen if u.startswith(prefix))[-MOVE_SAMPLES:]:
+        slug = url.rstrip('/').rsplit('/', 1)[-1]
+        try:
+            response = httpx.get(url, timeout=FEED_TIMEOUT, follow_redirects=True, headers={'User-Agent': USER_AGENT})
+        except Exception:
+            continue
+        target = normalize_url(str(response.url))
+        if response.status_code < 400 and target != normalize_url(url) and target.endswith(f'/{slug}'):
+            # anthropic.com/claude- のように途中で終わる prefix は、最後の / より後ろをそのまま引き継ぐ
+            found[target[: -len(slug)] + prefix.rsplit('/', 1)[1]] += 1
+    moved_to, count = found.most_common(1)[0] if found else (None, 0)
+    return moved_to if count >= 2 else None
+
+
+def fetch_sitemap_articles(state, feed_cfg):
+    """sitemap 型のフィードを、置き場所の引っ越しを追いながら読む。(feed, 問題, 引っ越しの記録 or None) を返す。
+
+    引っ越し先は state に覚えておき、config.yaml を書き換えるまではそれを使う。
+    """
+    url, prefix = feed_cfg['url'], feed_cfg['prefix']
+    raw = state.get(feed_state_key(feed_cfg))
+    raw = raw if isinstance(raw, dict) else {}
+    current = raw.get('moved_to') or prefix
+    feed, problem = fetch_sitemap_feed(url, current)
+    if not problem or not problem.startswith(NO_MATCHING_URL):
+        return feed, problem, {'to': current, 'new': False} if current != prefix else None
+
+    moved_to = find_moved_prefix(current, raw.get('seen', []))
+    if not moved_to:
+        return feed, problem, None
+    feed, problem = fetch_sitemap_feed(url, moved_to)
+    return feed, problem, None if problem else {'from': current, 'to': moved_to, 'new': True}
 
 
 def feed_state_key(feed_cfg):
@@ -1207,15 +1878,24 @@ def normalize_url(url):
     return url.rstrip('/')
 
 
-def read_sitemap_state(state, key, legacy_url, entries):
+def read_sitemap_state(state, key, legacy_url, entries, moved=None):
     """sitemap 型フィードの既読URL集合を返す。(seen or None, 移行したか)。None は真の初回。
 
     旧形式（URLキー + watermark）が残っていれば、そこから既読集合を復元する。
     旧形式で「既読」だった条件 = recent_ids に載っている、または lastmod が透かし以前。
+    moved は、この回に見つけた引っ越し。既読の URL も新しい場所のものに読み替える。
     """
     raw = state.get(key)
     if isinstance(raw, dict) and 'seen' in raw:
-        return {normalize_url(u) for u in raw['seen']}, False
+        seen = {normalize_url(u) for u in raw['seen']}
+        if moved and moved['new']:
+            seen = {moved['to'] + u.removeprefix(moved['from']) for u in seen if u.startswith(moved['from'])}
+        return seen, False
+
+    # config.yaml の prefix を引っ越し先に書き換えた直後。追いかけていた間の既読を引き継ぐ
+    followed = moved_state_key(state, key, legacy_url)
+    if followed:
+        return {normalize_url(u) for u in state[followed]['seen']}, True
 
     legacy = state.get(legacy_url)
     if isinstance(legacy, dict) and legacy.get('watermark'):
@@ -1226,6 +1906,15 @@ def read_sitemap_state(state, key, legacy_url, entries):
         return seen, True
 
     return None, False
+
+
+def moved_state_key(state, key, url):
+    """config.yaml の prefix を引っ越し先へ書き換えたとき、書き換える前の state のキーを返す。無ければ None。"""
+    head = f'sitemap:{url}:'
+    for other, raw in state.items():
+        if other.startswith(head) and isinstance(raw, dict) and raw.get('moved_to') and head + raw['moved_to'] == key:
+            return other
+    return None
 
 
 def read_feed_state(state, url):
@@ -1306,16 +1995,19 @@ def check_rss_feeds(config, state, now=None):
     # ID だけを付け直された記事を見分けるための、直近の実行で扱い済みの URL（下の repeats）
     handled = handled_links(state)
 
-    for feed_cfg in config.get('feeds', []):
+    for order, feed_cfg in enumerate(config.get('feeds', [])):
         name = feed_cfg.get('name')
         url = feed_cfg.get('url')
         topic = feed_cfg.get('topic', DEFAULT_TOPIC)
         source_mode = feed_cfg.get('source_mode', 'url')
         is_sitemap = feed_cfg.get('type') == 'sitemap'
+        solo = feed_cfg.get('episode') == 'solo'
+        must_see = bool(feed_cfg.get('priority'))
         print(f"Checking feed: {name} ({url})")
 
+        moved = None
         if is_sitemap:
-            feed, problem = fetch_sitemap_feed(url, feed_cfg['prefix'])
+            feed, problem, moved = fetch_sitemap_articles(state, feed_cfg)
         else:
             feed, problem = fetch_feed(url)
         if problem:
@@ -1325,23 +2017,26 @@ def check_rss_feeds(config, state, now=None):
 
         # categories: RSS のカテゴリで絞る（OpenAI の Company / Startup / Global Affairs のような
         # 開発者向けでない投稿を落とす）。一致しない記事は最初から存在しないものとして扱うので、
-        # 既読状態にも透かしにも影響しない。
+        # 既読状態にも透かしにも影響しない。exclude（題名か URL にこの語があれば外す）も同じ扱い。
         wanted = set() if is_sitemap else {c.strip().lower() for c in feed_cfg.get('categories', [])}
-        skipped_by_category = 0
+        unwanted = [w.strip().lower() for w in feed_cfg.get('exclude', [])]
+        filtered_out = 0
         entries = []
         for entry in feed.entries:
             eid = entry_key(entry)
             link = getattr(entry, 'link', None)
             if not eid or not link:
                 continue
-            if wanted and not wanted & entry_categories(entry):
-                skipped_by_category += 1
+            title = getattr(entry, 'title', '(no title)')
+            haystack = f'{title}\n{link}'.lower()
+            if (wanted and not wanted & entry_categories(entry)) or any(w in haystack for w in unwanted):
+                filtered_out += 1
                 continue
             entries.append(
                 {
                     'id': eid,
                     'ts': entry_time(entry),
-                    'title': getattr(entry, 'title', '(no title)'),
+                    'title': title,
                     'link': link,
                     'feed_name': name,
                     'feed_url': url,
@@ -1349,14 +2044,19 @@ def check_rss_feeds(config, state, now=None):
                     # ボット対策で本文が取れないホストは、URLではなくRSSの配信内容を投入する
                     'source_mode': source_mode,
                     'summary': entry_summary(entry),
-                    'has_content': entry_has_content(entry, link),
+                    'has_content': bool(feed_cfg.get('full_text')) or entry_has_content(entry, link),
+                    # 番組の分け方と優先順（plan_episodes / select_articles）
+                    'solo': solo,
+                    'must_see': must_see,
+                    '_order': order,
+                    'slug_title': is_sitemap,
                 }
             )
 
-        if not entries and skipped_by_category:
+        if not entries and filtered_out:
             # 絞り込みに合う記事が今の表示範囲に無いだけ（取得の失敗ではない）。通知はしない。
             # 既読状態も作らないので、合う記事が現れた回が初回になり、その最新 1 件を処理する
-            print(f"[{name}] No entries in categories {sorted(wanted)} ({skipped_by_category} skipped).")
+            print(f"[{name}] No entries left after filtering ({filtered_out} skipped).")
             continue
         if not entries:
             print(f"[{name}] Warning: 有効なエントリがありません")
@@ -1368,7 +2068,16 @@ def check_rss_feeds(config, state, now=None):
             # sitemap は毎回全URLを返すので、既読URL集合の membership 判定が正確に成立する。
             # lastmod は「最終更新日」であり、古い記事の修正で動く。watermark(時刻)で判定すると
             # 4月の記事が7月の修正で「新着」に化けるので、lastmod は新着判定に使わない。
-            seen, _migrated = read_sitemap_state(state, key, url, entries)
+            seen, _migrated = read_sitemap_state(state, key, url, entries, moved)
+            if moved and moved['new']:
+                print(f"[{name}] The articles moved from {moved['from']} to {moved['to']}; following them.")
+                warnings.append(
+                    (
+                        name,
+                        f"記事の置き場所が {moved['from']} から {moved['to']} へ移っていたので、自動で追いかけた"
+                        '（config.yaml の prefix も書き換えておくと確実）',
+                    )
+                )
             first_run = seen is None
             unread = entries if first_run else [e for e in entries if normalize_url(e['id']) not in seen]
             result = {
@@ -1379,6 +2088,7 @@ def check_rss_feeds(config, state, now=None):
                 'entries': entries,
                 'first_run': first_run,
                 'seen': seen or set(),
+                'moved_to': moved['to'] if moved else None,
             }
         else:
             watermark, floor, recent_ids = read_feed_state(state, key)
@@ -1461,8 +2171,9 @@ def check_rss_feeds(config, state, now=None):
                     )
                 )
 
+        # priority のフィードは「絶対に逃したくない」と決めたものなので、遅れても流す。
         stale = []
-        if MAX_AGE_HOURS and not is_sitemap:
+        if MAX_AGE_HOURS and not is_sitemap and not must_see:
             cutoff = now - datetime.timedelta(hours=MAX_AGE_HOURS)
             stale = [e for e in unread if e['ts'] is not None and e['ts'] < cutoff]
             if stale:
@@ -1500,9 +2211,11 @@ def check_rss_feeds(config, state, now=None):
             # 初回は最新1件だけ処理し、残りは既読にする（過去記事の洪水を防ぐ）
             picked = unread[-1:]
             covered = host_covered_until(state, url, key)
-            if picked and covered and picked[0]['ts'] and picked[0]['ts'] <= covered:
-                # 同じホストの別フィード（置き換え前の全体版など）がこの時刻までを処理済み。
-                # 最新 1 件も放送済みの可能性が高いので、初回は既読化だけにする
+            if picked and (
+                picked[0]['link'] in handled or (covered and picked[0]['ts'] and picked[0]['ts'] <= covered)
+            ):
+                # 同じホストの別フィード（置き換え前の全体版など）がこの時刻までを処理済みか、同じ記事を直近の
+                # 回で流している（2026-12 に GitHub がフィードごと別のホストへ移った）。初回は既読化だけにする
                 picked = []
                 print(
                     f"[{name}] First run: marking all {len(entries)} entries as read (already covered by a feed on this host)."
@@ -1519,10 +2232,21 @@ def check_rss_feeds(config, state, now=None):
                     f"[{name}] latest mode: processing the newest {len(picked)} of {len(unread)} unread; skipping the rest."
                 )
         else:
-            # 古い順に処理する。上限を超えた分は「既読にせず」次回に持ち越す
-            picked = unread[:MAX_ARTICLES_PER_FEED]
+            # 古い順に処理する。上限を超えた分は「既読にせず」次回に持ち越す。
+            # 1 記事 1 本のフィードと priority のフィードは、フィードごとの上限では切らない（select_articles が
+            # 全フィードを見渡して、優先するものと新しいものから選ぶ）
+            picked = unread if solo or must_see else unread[:MAX_ARTICLES_PER_FEED]
+            result['unread'] = unread
             if len(unread) > len(picked):
                 print(f"[{name}] {len(unread)} unread; processing {len(picked)}, carrying over the rest.")
+
+        if solo or is_sitemap:
+            # sitemap には題名も公開日も無く、1 記事 1 本の番組は本文の量で長さを決めるので、記事ページを読んでおく
+            misses = 0
+            for article in reversed(picked[-MAX_PAGE_FETCHES:]):
+                misses = 0 if enrich_from_page(article, from_sitemap=is_sitemap) else misses + 1
+                if misses == 3:
+                    break  # このサイトは読ませてくれない（題名は NotebookLM が付けたもので補う）
 
         for article in picked:
             article['_first_run'] = first_run
@@ -1552,6 +2276,8 @@ def _advance_sitemap_state(state, result, processed_ids, now):
     prev = state.get(key)
     legacy = state.get(result['url'])
     entry = {'seen': sorted(seen)}
+    if result.get('moved_to'):
+        entry['moved_to'] = result['moved_to']
     if result['first_run'] or picked_here:
         entry['last_new'] = now.isoformat()
     else:
@@ -1560,12 +2286,13 @@ def _advance_sitemap_state(state, result, processed_ids, now):
             if isinstance(source, dict) and source.get('last_new'):
                 entry['last_new'] = source['last_new']
                 break
+    # 旧形式（URLキー + watermark）と、引っ越しを追いかけていた書き換え前のキーは、移行済みなので掃除する
+    state.pop(moved_state_key(state, key, result['url']), None)
     state[key] = entry
-    # 旧形式（URLキー + watermark）は移行済みなので掃除する
     state.pop(result['url'], None)
 
 
-def record_run(state, now, aired, skipped, blocked, first_runs):
+def record_run(state, now, aired, skipped, blocked, first_runs, **details):
     """この回に流したもの・見送ったもの・取り込めなかったものを state に残す（直近 MAX_RUN_HISTORY 回）。
 
     週 1 回の点検（scripts/weekly_check.py）が、フィードの中身と突き合わせて取りこぼしと二重放送を数えるために使う。
@@ -1573,14 +2300,29 @@ def record_run(state, now, aired, skipped, blocked, first_runs):
     """
     runs = state.get(RUNS_KEY)
     runs = runs if isinstance(runs, list) else []
-    runs.append(
-        {'at': now.isoformat(), 'aired': aired, 'skipped': skipped, 'blocked': blocked, 'first_run': first_runs}
-    )
-    state[RUNS_KEY] = runs[-MAX_RUN_HISTORY:]
+    run = {'at': now.isoformat(), 'aired': aired, 'skipped': skipped, 'blocked': blocked, 'first_run': first_runs}
+    # details は番組の本数と音声の結果、利用枠の使用率など。点検とやり直しの回が見るだけで、既読の判定には使わない
+    run |= {k: v for k, v in details.items() if v}
+    state[RUNS_KEY] = [*runs, run][-MAX_RUN_HISTORY:]
 
 
-def advance_state(state, feed_results, processed, now=None):
-    """実際に処理できた記事の分だけ既読を進める。"""
+def runs_today(state, now):
+    """同じ日（LOCAL_TZ）の前の回までの記録。朝の見回りがやり直しを起動した回で、続きとして扱うために見る。"""
+    today = now.astimezone(LOCAL_TZ).date()
+    runs = state.get(RUNS_KEY)
+    return [
+        r
+        for r in (runs if isinstance(runs, list) else [])
+        if isinstance(r, dict) and datetime.datetime.fromisoformat(r['at']).astimezone(LOCAL_TZ).date() == today
+    ]
+
+
+def advance_state(state, feed_results, processed, now=None, unprocessed=()):
+    """実際に処理できた記事の分だけ既読を進める。
+
+    unprocessed は、選んだのに処理できなかった記事。初回と mode: latest は残りを全部既読にするので、
+    これを渡さないと、取り込みに失敗した最新の 1 件まで既読になる。
+    """
     now = now or datetime.datetime.now(UTC)
     processed_ids = {a['id'] for a in processed}
     # 同じ URL を複数のフィードが配信していた場合、ノートブックに入ったのは 1 件でも
@@ -1628,7 +2370,8 @@ def advance_state(state, feed_results, processed, now=None):
 
         if mark_all:
             # 全件既読。振り返り範囲に入る記事と日付なしの記事は、時刻では既読と判定できないので ID で覚える
-            recorded = [e['id'] for e in entries if e['ts'] is None or e['ts'] >= threshold]
+            left = {a['link'] for a in unprocessed}
+            recorded = [e['id'] for e in entries if (e['ts'] is None or e['ts'] >= threshold) and e['link'] not in left]
         else:
             # 処理した記事は時刻に関係なく ID で覚える（公開時刻が後から動いても再放送しない）。
             # 記録するのは「処理した」ものだけ。未処理の分まで載せると、持ち越したはずの記事や
@@ -1686,26 +2429,45 @@ def _is_priority(article):
 
 
 def select_articles(candidates):
-    """全体上限を適用する。初回実行分（各フィード1件）と mode: latest 分（各フィード N 件）は常に通す。
+    """この回に流す記事を選ぶ。初回実行分（各フィード1件）と mode: latest 分（各フィード N 件）は常に通す。
 
-    残りの枠は、フィードの表示範囲から押し出されるまでの余裕が小さい記事から埋め、同じ余裕なら古い順。
+    1 記事 1 本（episode: solo）の記事は、まとめの枠とは別に MAX_SOLO_EPISODES まで選ぶ。優先フィード
+    （priority）を先に、その中では新しい順。上限に届くのは障害明けなどで溜まったときだけで、そのとき
+    古い順に流すと、今日の発表が何日も後ろへ回る（2026-12 の Claude Blog は中央値 3.2 日遅れだった）。
+
+    まとめに入る記事は、優先フィードの分を必ず通し、残りの枠を、フィードの表示範囲から押し出されるまでの
+    余裕が小さい記事から埋める。同じ余裕なら古い順。
     全体を古い順だけで切ると、障害明けのように古い記事を溜めたフィードが毎回枠を使い切り、
     表示件数の少ないフィードの記事が枠を得る前にフィードから消える（2026-08-20〜09-13 に 135 件。
     うち GitHub Changelog は 10 件 ≒ 1 日分しか表示せず、152 件中 101 件を失った）。
     同じフィードの中では古いほど余裕が小さいので、フィード内の「古い順に消化」は変わらない。
     """
     candidates = dedupe_by_link(candidates)
-    priority = [a for a in candidates if _is_priority(a)]
+    solo = sorted(
+        [a for a in candidates if a.get('solo')],
+        key=lambda a: (not _is_priority(a), not a.get('must_see'), -(a['ts'] or EPOCH).timestamp()),
+    )
+    always = sum(_is_priority(a) for a in solo)
+    selected_solo = solo[: max(MAX_SOLO_EPISODES, always)]
+
+    shared = [a for a in candidates if not a.get('solo')]
+    priority = [a for a in shared if _is_priority(a) or a.get('must_see')]
     rest = sorted(
-        [a for a in candidates if not _is_priority(a)],
+        [a for a in shared if not (_is_priority(a) or a.get('must_see'))],
         key=lambda e: (e.get('_headroom', NEVER_SCROLLS_OUT), e['ts'] or EPOCH),
     )
-
     remaining = max(MAX_ARTICLES_TOTAL - len(priority), 0)
-    selected = priority + rest[:remaining]
+    selected = selected_solo + priority + rest[:remaining]
     if len(selected) < len(candidates):
         print(f"Capping articles from {len(candidates)} to {len(selected)}.")
     return selected
+
+
+def waiting_articles(feed_results, selected):
+    """選ばれずに次の回へ持ち越す記事。同じ URL を別のフィードの記事として選んだものは含めない。"""
+    chosen = {a['link'] for a in selected}
+    left = [e for r in feed_results for e in r.get('unread', []) if e['link'] not in chosen]
+    return sorted(dedupe_by_link(left), key=lambda a: (not a['must_see'], a['_order']))
 
 
 def check_config_command():
@@ -1734,7 +2496,6 @@ def main():
         sys.exit(check_config_command())
 
     webhook_url = os.environ.get('NOTIFY_WEBHOOK_URL')
-    notebook_title = None
 
     try:
         # 設定の読み込みと検査も try の中で行い、壊れた config も（ログだけでなく）通知に出す
@@ -1762,7 +2523,17 @@ def main():
         stale_links = [e['link'] for r in feed_results for e in r.get('skipped', [])]
         first_runs = [r['name'] for r in feed_results if r['first_run']]
 
-        if not candidates:
+        # 前の回に作れなかった音声の作り直しを先に置く。同じ条件なら、待たせている方から枠を使う
+        redo, abandoned = reopen_episodes(state, run_at)
+        if abandoned:
+            names = '、'.join(abandoned)
+            send_maintenance_warning(webhook_url, f'🙅 {names} の音声は 48 時間作れなかったので、あきらめたよ')
+        new_articles = select_articles(candidates) if candidates else []
+        waiting = waiting_articles(feed_results, new_articles)
+        earlier = runs_today(state, run_at)
+        planned = plan_episodes(new_articles, first_number=sum(r.get('episodes', 0) for r in earlier) + 1)
+
+        if not planned and not redo:
             print("No new articles detected.")
             send_no_news_notification(webhook_url)
             advance_state(state, feed_results, [])
@@ -1771,80 +2542,79 @@ def main():
             run_maintenance(config, state, webhook_url)
             return
 
-        new_articles = select_articles(candidates)
-        print(f"Detected {len(new_articles)} new articles in total.")
+        print(f"Detected {len(new_articles)} new articles in total; making {len(planned)} episode(s).")
+        usage_before = read_usage()
 
-        # トピック(AI / Infra)ごとに別ノートブックへ。混ぜるとラジオの話題が散らかるため
-        by_topic = {}
-        for art in new_articles:
-            by_topic.setdefault(art.get('topic', DEFAULT_TOPIC), []).append(art)
+        # 1. ノートブックの用意、ソースの追加と待機、音声の生成の開始。失敗は番組ごとに記録して先へ進む
+        for episode in redo:
+            start_audio(config, episode)
+        notebooks = {}  # 題名 -> (ID, この実行で作ったか)。開けなければ例外
+        for episode in planned:
+            episode.at = run_at.isoformat()
+            produce_episode(config, episode, notebooks)
+        episodes = redo + planned
 
-        processed = []  # 実際にノートブックへ入った（または取り込み不能と確定した）記事
-        blocked = []  # ボット対策ページで中身が取れなかった [(url, title)]
-        failures = []  # (notebook_title, exception) ノートブック作成・ソース投入の失敗。記事は持ち越す
-        audio_failures = []  # (notebook_title, exception) ソースは入ったが音声を開始できなかった。記事は既読
-        notebooks = {}  # topic -> (title, notebook_id)。通知にノートブックへのリンクを載せる
-        no_audio = set()  # 音声を開始しなかった/できなかったトピック。通知で「開始した」と言わない
-        for topic, articles in by_topic.items():
-            notebook_title = notebook_title_for(config, topic=topic)
-            try:
-                # 1. ノートブックの取得・作成
-                notebook_id = get_or_create_notebook(notebook_title)
-                notebooks[topic] = (notebook_title, notebook_id)
+        # 2. 状態保存（取り込めた記事と、取り込めないと確定した記事の分だけ既読を進める。失敗分は次回に持ち越す）。
+        #    音声の完成を待つ前に保存する。待っている間に実行が止まっても、同じ記事を二重に入れないため
+        failed = [pair for e in planned for pair in e.failed]
+        given_up = count_source_failures(state, failed, run_at)
+        retry_links = {a['link'] for a, _reason in failed} - {a['link'] for a in given_up}
+        blocked = sorted({url for e in planned for url, _title in e.blocked} | {a['link'] for a in given_up})
+        aired = [a['link'] for e in planned if e.status != NOT_PREPARED for a in e.included]
+        done = {*aired, *blocked}
+        advance_state(
+            state,
+            feed_results,
+            [a for a in new_articles if a['link'] in done],
+            unprocessed=[a for a in new_articles if a['link'] not in done],
+        )
 
-                # 2. ソースの追加 & 待機（ボット対策ページを掴んだソースはここで除去される）
-                usable_ids, topic_blocked = add_sources_and_wait(notebook_id, articles)
+        def save_progress(**details):
+            still_open = [e.to_state() for e in episodes if e.status in (STARTED, SCHEDULED, AUDIO_FAILED)]
+            saved = dict(state)
+            saved[OPEN_KEY] = [*state[OPEN_KEY], *still_open]
+            record_run(
+                saved,
+                run_at,
+                aired,
+                stale_links,
+                blocked,
+                first_runs,
+                failed=sorted(retry_links),
+                waiting=[a['link'] for a in waiting if a['must_see']],
+                told=[a['link'] for e in planned if e.status == NOT_PREPARED for a in e.articles],
+                episodes=len(planned),
+                audio=dict(Counter(e.status for e in episodes)),
+                errors=[message_id(m) for m in episode_errors(episodes)],
+                **details,
+            )
+            save_state(saved)
+            return saved
 
-                # 3. ラジオの生成トリガー（音声設定は topics.<topic>.audio → settings.audio の順）
-                if usable_ids:
-                    audio = audio_settings_for(config, topic)
-                    try:
-                        generate_audio(
-                            notebook_id,
-                            language=audio['language'],
-                            prompt=audio.get('prompt'),
-                            length=audio.get('length'),
-                            fmt=audio.get('format'),
-                            # scope: run（既定）= この回に入れた記事だけで 1 本。夕方の回が朝の記事を再放送しない
-                            source_ids=usable_ids if audio.get('scope', 'run') == 'run' else None,
-                        )
-                    except Exception as e:
-                        # ソースは既にノートブックに入っている。記事を未読のまま残すと次回また同じ URL を
-                        # 投入して重複するだけなので既読にし、音声だけ失敗として別枠で報告する
-                        # （日次の生成上限に当たると CLI は rate_limited で失敗する）
-                        print(f"[{topic}] Audio generation failed: {redact(e)}", file=sys.stderr)
-                        audio_failures.append((notebook_title, e))
-                        no_audio.add(topic)
-                else:
-                    print(f"[{topic}] No usable sources; skipping audio generation.")
-                    no_audio.add(topic)
+        saved = save_progress()
 
-                processed.extend(articles)
-                blocked.extend(topic_blocked)
-            except Exception as e:
-                # 片方のトピックが失敗しても、もう片方のラジオは配信する
-                print(f"Error processing topic '{topic}': {redact(e)}", file=sys.stderr)
-                failures.append((notebook_title, e))
+        # 3. 音声の完成を見届ける（settings.audio_wait_minutes。0 なら「開始した」ところで知らせる）
+        if AUDIO_WAIT_MINUTES:
+            wait_for_audio(episodes, AUDIO_WAIT_MINUTES)
+        saved = save_progress(usage={'before': usage_before, 'after': read_usage()})
 
-        # 4. 通知の送信（取り込めなかった記事は「生成開始」の一覧に載せず、正直に別枠で報告）
-        blocked_urls = {url for url, _title in blocked}
-        listed = [a for a in processed if a['link'] not in blocked_urls]
-        if listed or blocked:
-            send_notification(webhook_url, listed, blocked, notebooks, no_audio)
+        # 4. 通知の送信（取り込めなかった記事は番組の一覧に載せず、正直に別枠で報告）
+        told = {link for r in earlier for link in r.get('told', [])}
+        send_notification(webhook_url, episodes, waiting, given_up, waited=bool(AUDIO_WAIT_MINUTES), told=told)
 
-        # 5. 状態保存（処理できたトピックの記事の分だけ既読を進める。失敗分は次回に持ち越す）
-        advance_state(state, feed_results, processed)
-        record_run(state, run_at, [a['link'] for a in listed], stale_links, sorted(blocked_urls), first_runs)
-        save_state(state)
+        # 5. メンテナンス（古いラジオの削除・停滞フィード検知。失敗しても本体は成功扱い）
+        run_maintenance(config, saved, webhook_url)
 
-        # 6. メンテナンス（古いラジオの削除・停滞フィード検知。失敗しても本体は成功扱い）
-        run_maintenance(config, state, webhook_url)
-
-        if failures or audio_failures:
-            for title, e in failures:
-                send_error_notification(webhook_url, describe_failure(e), title)
-            for title, e in audio_failures:
-                send_error_notification(webhook_url, f"{AUDIO_FAILED_NOTE}\n\n{describe_failure(e)}", title)
+        # 6. 失敗の報告。やり直しの回でも同じ失敗が続くときに、同じ通知を繰り返さない
+        errors = episode_errors(episodes)
+        reported = {m for r in earlier for m in r.get('errors', [])}
+        for message, titles in errors.items():
+            if message_id(message) in reported:
+                print('The same error was already reported today; not repeating it.')
+            else:
+                send_error_notification(webhook_url, message, '、'.join(dict.fromkeys(titles)))
+        if errors or retry_links:
+            # 0 以外で終わると、朝の見回り（.github/workflows/tick.yml）が同じ朝のうちにやり直す
             sys.exit(1)
         print("Batch process completed successfully.")
 
@@ -1852,7 +2622,7 @@ def main():
         import traceback
 
         print(f"Unexpected error: {redact(traceback.format_exc())}", file=sys.stderr)
-        send_error_notification(webhook_url, describe_failure(e), notebook_title)
+        send_error_notification(webhook_url, describe_failure(e))
         sys.exit(1)
 
 
