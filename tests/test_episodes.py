@@ -274,6 +274,29 @@ def test_solo_cap_keeps_must_see_and_newest_first(monkeypatch):
     assert [a['title'] for a in rb.select_articles(solo + must)] == ['must-1', 'must-0', 'other-2']
 
 
+def test_backlog_of_must_see_articles_does_not_starve_todays_other_articles(monkeypatch):
+    """溜まった優先記事が枠を使い切ると、ほかのフィードの新しい記事が、待つあいだに古くなって見送られる。"""
+    monkeypatch.setattr(rb, 'MAX_SOLO_EPISODES', 3)
+    monkeypatch.setattr(rb, 'MAX_AGE_HOURS', 72)
+    backlog = [candidate(f'old-{i}', hours=i, solo=True, must_see=True) for i in range(5)]
+    today = [candidate('blog', hours=200, solo=True), candidate('must', hours=190, solo=True, must_see=True)]
+    chosen = rb.select_articles([*backlog, *today], now=BASE + 201 * HOUR)
+    assert [a['title'] for a in chosen] == ['must', 'blog', 'old-4']
+
+
+def test_waiting_articles_are_listed_only_in_the_run_that_put_them_off(radio):
+    """溜まっているあいだ、同じ一覧を毎朝送らない。優先フィードの記事は、最初の回に全部並べる。"""
+    warm_up(radio, [{**BLOG, 'priority': True}], limits={'solo': 1})
+    slugs = [f'new-{i:02d}' for i in range(4)]
+    add(radio, BLOG, *map(blog_entry, slugs))
+    for i, slug in enumerate(slugs):
+        radio.pages[f'https://s.example/blog/{slug}'] = page(f'記事{i:02d}', hours=i)
+    text = radio.run()
+    assert '次の回にまわしたよ（3件）' in text and all(f'記事{i:02d}' in text for i in range(4))
+    text = radio.run()
+    assert '次の回にまわした' not in text and '順番待ちは、あと 2 件' in text and '記事00' not in text
+
+
 def test_articles_over_the_solo_cap_wait_for_the_next_run_and_are_listed(radio):
     warm_up(radio, [{**BLOG, 'priority': True}], limits={'solo': 2})
     add(radio, BLOG, *[blog_entry(f'new-{i}') for i in range(3)])
@@ -305,6 +328,23 @@ def test_exclude_drops_matching_articles_from_feeds_and_sitemaps(radio):
     text = radio.run()
     assert 'real' in text and '2.1.300' in text
     assert 'claude-corps' not in text and 'ai gateway' not in text
+
+
+def test_items_with_the_same_title_are_told_apart_by_their_anchor(radio):
+    """Claude Platform のリリースノートは、同じ日の項目がどれも「… release notes — 日付」という題名。"""
+    warm_up(radio, [CHANGELOG])
+    page_url = 'https://p.example/release-notes'
+    add(
+        radio,
+        CHANGELOG,
+        entry('Release notes — 12/21', 1, link=f'{page_url}#thinking-titles', summary='x'),
+        entry('Release notes — 12/21', 2, link=f'{page_url}#fast-mode', summary='x'),
+        entry('2.1.300', 3, link=f'{page_url}#2-1-300', summary='x'),
+    )
+    text = radio.run()
+    assert 'Release notes — 12/21（thinking titles）' in text and 'Release notes — 12/21（fast mode）' in text
+    assert '|2.1.300>' in text  # 題名だけで区別できるものは、そのまま
+    assert '## 1. Release notes — 12/21（thinking titles）' in radio.nlm.texts()[0]
 
 
 # --- 記事ページから補う ----------------------------------------------------------------

@@ -11,7 +11,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from urllib.parse import urldefrag, urlparse
+from urllib.parse import unquote, urldefrag, urlparse
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
 
@@ -1360,7 +1360,7 @@ def episode_block(episode, is_discord, numbered, waited, notebook=''):
     for article in articles:
         lines.append(article_line(article, is_discord))
         if episode.status == TEXT_ONLY and article.get('summary'):
-            lines.append(f"　　{slack_safe(article['summary'], is_discord)}")
+            lines += [f'　　{slack_safe(line, is_discord)}' for line in article['summary'].splitlines() if line.strip()]
     return '\n'.join(lines)
 
 
@@ -1391,7 +1391,7 @@ def send_notification(webhook_url, episodes, waiting=(), given_up=(), waited=Fal
 
     waiting: 1 回の上限を超えて次の回にまわした記事。given_up: 何日も取り込めず、あきらめて既読にした記事。
     waited: 音声の完成を待ったか。待っていなければ、作成中のものを「開始した」とだけ言う。
-    told: 流せなかったことを、同じ日の前の回で知らせてある記事の URL（やり直しのたびに繰り返さない）。
+    told: 流せなかったこと（次の回にまわしたことを含む）を、前の回で知らせてある記事の URL。繰り返さない。
     """
     if not webhook_url:
         print("No notification Webhook URL configured. (NOTIFY_WEBHOOK_URL is empty)")
@@ -1424,10 +1424,15 @@ def send_notification(webhook_url, episodes, waiting=(), given_up=(), waited=Fal
             for a in unmade
         )
         parts.append(f'📰 ラジオは作れなかったけど、新着はこれだよ（{len(unmade)}件）\n{lines}')
-    if waiting:
-        lines = '\n'.join(article_line(a, is_discord) for a in waiting[:LIST_MAX])
-        more = f'\n…ほか {len(waiting) - LIST_MAX} 件' if len(waiting) > LIST_MAX else ''
-        parts.append(f'📥 1 回の上限を超えたから、次の回にまわしたよ（{len(waiting)}件）\n{lines}{more}')
+    fresh = [a for a in waiting if a['link'] not in told]
+    if fresh:
+        # 優先フィードの記事は、ラジオになるのを待たずに読めるように、全部並べる
+        shown_waiting = fresh[: max(LIST_MAX, sum(a['must_see'] for a in fresh))]
+        lines = '\n'.join(article_line(a, is_discord) for a in shown_waiting)
+        more = f'\n…ほか {len(fresh) - len(shown_waiting)} 件' if len(fresh) > len(shown_waiting) else ''
+        parts.append(f'📥 1 回の上限を超えたから、次の回にまわしたよ（{len(fresh)}件）\n{lines}{more}')
+    if parts and len(waiting) > len(fresh):
+        parts.append(f'📥 前の回からの順番待ちは、あと {len(waiting) - len(fresh)} 件（新しい記事が少ない回に流すね）')
     blocked = [url for e in episodes for url, _title in e.blocked]
     if blocked:
         lines = '\n'.join(f'・{url}' for url in blocked)
@@ -1998,16 +2003,16 @@ def is_unread(entry_id, ts, threshold, recent_ids):
     return ts >= threshold
 
 
-def handled_links(state):
-    """直近の実行記録（_runs）で、流した・見送った・取り込めなかったのどれかに決まった記事の URL。"""
+def past_runs(state):
+    """直近の実行記録（_runs）。記録が無い・壊れているときは空として扱う。"""
     runs = state.get(RUNS_KEY)
-    runs = runs if isinstance(runs, list) else []
+    return [run for run in runs if isinstance(run, dict)] if isinstance(runs, list) else []
+
+
+def handled_links(state):
+    """直近の実行記録で、流した・見送った・取り込めなかったのどれかに決まった記事の URL。"""
     return {
-        link
-        for run in runs
-        if isinstance(run, dict)
-        for kind in ('aired', 'skipped', 'blocked')
-        for link in run.get(kind) or []
+        link for run in past_runs(state) for kind in ('aired', 'skipped', 'blocked') for link in run.get(kind) or []
     }
 
 
@@ -2077,6 +2082,14 @@ def check_rss_feeds(config, state, now=None):
                     'slug_title': is_sitemap,
                 }
             )
+
+        # 変更履歴には、同じ日の項目がどれも同じ題名のものがある（Claude Platform の「… release notes — 日付」）。
+        # 原稿でも通知でも見分けられるように、リンクの # の後ろを題名に添える
+        same_title = Counter(e['title'] for e in entries)
+        for e in entries:
+            anchor = unquote(urldefrag(e['link']).fragment)
+            if anchor and same_title[e['title']] > 1:
+                e['title'] += f"（{anchor.replace('-', ' ')}）"
 
         if not entries and filtered_out:
             # 絞り込みに合う記事が今の表示範囲に無いだけ（取得の失敗ではない）。通知はしない。
@@ -2324,21 +2337,18 @@ def record_run(state, now, aired=(), skipped=(), blocked=(), first_run=(), **det
     実行ログは 90 日で消え、取り出すにも API が要るので、読み取りだけで済む state に置く。
     details は番組の本数と音声の結果、利用枠の使用率、知らせた警告の印など。空のものは残さない。
     """
-    runs = state.get(RUNS_KEY)
-    runs = runs if isinstance(runs, list) else []
     run = {'at': now.isoformat(), 'aired': aired, 'skipped': skipped, 'blocked': blocked, 'first_run': first_run}
     run |= {k: v for k, v in details.items() if v}
-    state[RUNS_KEY] = [*runs, run][-MAX_RUN_HISTORY:]
+    state[RUNS_KEY] = [*past_runs(state), run][-MAX_RUN_HISTORY:]
 
 
 def runs_today(state, now):
     """同じ日（LOCAL_TZ）の前の回までの記録。朝の見回りがやり直しを起動した回で、続きとして扱うために見る。"""
     today = now.astimezone(LOCAL_TZ).date()
-    runs = state.get(RUNS_KEY)
     return [
-        r
-        for r in (runs if isinstance(runs, list) else [])
-        if isinstance(r, dict) and datetime.datetime.fromisoformat(r['at']).astimezone(LOCAL_TZ).date() == today
+        run
+        for run in past_runs(state)
+        if datetime.datetime.fromisoformat(run['at']).astimezone(LOCAL_TZ).date() == today
     ]
 
 
@@ -2494,12 +2504,14 @@ def _is_priority(article):
     return bool(article.get('_priority') or article.get('_first_run'))
 
 
-def select_articles(candidates):
+def select_articles(candidates, now=None):
     """この回に流す記事を選ぶ。初回実行分（各フィード1件）と mode: latest 分（各フィード N 件）は常に通す。
 
     1 記事 1 本（episode: solo）の記事は、まとめの枠とは別に MAX_SOLO_EPISODES まで選ぶ。優先フィード
     （priority）を先に、その中では新しい順。上限に届くのは障害明けなどで溜まったときだけで、そのとき
     古い順に流すと、今日の発表が何日も後ろへ回る（2026-12 の Claude Blog は中央値 3.2 日遅れだった）。
+    公開から max_age_hours を過ぎた優先フィードの記事は、ほかのフィードの新しい記事の後に回す。溜まった分が
+    毎回の枠を使い切ると、待っているあいだにほかのフィードの記事が古くなり、流さずに見送られてしまう。
 
     まとめに入る記事は、優先フィードの分を必ず通し、残りの枠を、フィードの表示範囲から押し出されるまでの
     余裕が小さい記事から埋める。同じ余裕なら古い順。
@@ -2509,10 +2521,14 @@ def select_articles(candidates):
     同じフィードの中では古いほど余裕が小さいので、フィード内の「古い順に消化」は変わらない。
     """
     candidates = dedupe_by_link(candidates)
-    solo = sorted(
-        [a for a in candidates if a.get('solo')],
-        key=lambda a: (not _is_priority(a), not a.get('must_see'), -(a['ts'] or EPOCH).timestamp()),
-    )
+    now = now or datetime.datetime.now(UTC)
+    oldest = now - datetime.timedelta(hours=MAX_AGE_HOURS) if MAX_AGE_HOURS else EPOCH
+
+    def solo_rank(article):
+        ts = article['ts'] or now
+        return not _is_priority(article), ts < oldest, not article.get('must_see'), -ts.timestamp()
+
+    solo = sorted([a for a in candidates if a.get('solo')], key=solo_rank)
     always = sum(_is_priority(a) for a in solo)
     selected_solo = solo[: max(MAX_SOLO_EPISODES, always)]
 
@@ -2600,7 +2616,7 @@ def main():
         facts = {
             'skipped': [e['link'] for r in feed_results for e in r.get('skipped', [])],
             'first_run': [r['name'] for r in feed_results if r['first_run']],
-            'waiting': [a['link'] for a in waiting if a['must_see']],
+            'waiting': [a['link'] for a in waiting],
             'login': os.environ.get('NOTEBOOKLM_SESSION'),  # 前の回から引き継げたか（scripts/keep_session.py）
         }
 
@@ -2643,6 +2659,7 @@ def main():
 
         # 3. 通知の送信（取り込めなかった記事は番組の一覧に載せず、正直に別枠で報告）
         told = {link for r in earlier for link in [*r.get('told', []), *r.get('failed', [])]}
+        told |= {link for r in past_runs(state) for link in r.get('waiting', [])}
         send_notification(webhook_url, episodes, waiting, given_up, waited=bool(AUDIO_WAIT_MINUTES), told=told)
 
         # 4. メンテナンス（古いラジオの削除・停滞フィード検知。失敗しても本体は成功扱い）
