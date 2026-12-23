@@ -1,6 +1,8 @@
 """scripts/morning_tick.py（朝の見回り）の判断のテスト。GitHub の API は呼ばない。"""
 
 import datetime
+import re
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -66,3 +68,13 @@ def test_main_starts_the_batch_once(monkeypatch, capsys):
     runs.append(run('success'))
     tick.main()
     assert len(calls) == 1 and 'この回は終わっている' in capsys.readouterr().out
+
+
+def test_hourly_ticks_are_24_daily_entries_not_one_hourly_line():
+    """毎時の 1 行（7 * * * *）では、前の予約が届くまで次が入らず、19 時間に 2 本しか届かなかった（2026-12-23）。
+
+    schedule をコメントにしてあるテンプレートでも、使い始めた人がこの形で始められるようにする。
+    """
+    workflow = Path(__file__).parents[1] / '.github/workflows/morning-tick.yml'
+    entries = re.findall(r"- cron: '([^']+)'", workflow.read_text(encoding='utf-8'))
+    assert entries == [f'7 {hour} * * *' for hour in range(24)]
