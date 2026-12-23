@@ -1,0 +1,49 @@
+name: Morning tick
+
+# 朝の見回り（任意）。毎時動き、バッチ（rss-radio.yml）が EDITIONS の時刻を過ぎてもまだなら始め、
+# 失敗していたら次の見回りでやり直す。GitHub の定時実行が何時間も遅れても、時刻を過ぎて最初に届いた
+# 見回りがすぐ始めるので、遅れはおよそ 1 時間で済む（理由は scripts/morning_tick.py）。
+#
+# 使うには、下の schedule のコメントを外し、rss-radio.yml の schedule を消す。
+# 1 回は数秒でも、非公開のリポジトリでは 1 分に切り上げて数えられるので、月におよそ 750 分になる
+# （GitHub Free の無料枠は月におよそ 2,000 分。公開リポジトリは無料）。
+on:
+  # schedule:
+  #   - cron: '7 * * * *'
+  workflow_dispatch:       # 手動実行（動作の確認用。いつ動かしても、必要なければ何もしない）
+
+permissions:
+  contents: read
+  actions: write  # バッチの実行を調べて、始めるために必要
+
+# 溜まった予約がまとめて届いても、1 本ずつ確かめる（同時に見て、二重に始めないため）
+concurrency:
+  group: morning-tick
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TZ: Asia/Tokyo
+      EDITIONS: '06:50 17:15'  # 始める時刻（TZ の時刻。空白で区切って何回分でも）
+      MAX_TRIES: '3'           # 1 つの回を始める回数の上限（失敗したときのやり直しを含む）
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: その回がまだなら始める
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/morning_tick.py
+
+      - name: 見回りの失敗を知らせる
+        # 定時の開始をこの見回りだけに任せるので、黙って止まると、ラジオもエラーも届かなくなる
+        if: failure()
+        env:
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/notify.py "🚨 朝の見回りが失敗したよ。続くようなら、ラジオが始まらないかもしれない"

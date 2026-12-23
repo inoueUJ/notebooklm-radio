@@ -22,6 +22,11 @@ concurrency:
   group: rss-radio
   cancel-in-progress: false
 
+env:
+  # 'true' にすると、使うたびに新しくなるログインを次の回へ引き継ぐ。シークレットの固定のコピーより長く
+  # もつことを期待した、任意の機能（scripts/keep_session.py）。だめならシークレットから始めるだけ。
+  KEEP_SESSION: 'false'
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -69,25 +74,26 @@ jobs:
         env:
           NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          if [ -z "$NOTIFY_WEBHOOK_URL" ]; then exit 0; fi
-          python3 - <<'EOF'
-          import json, os, urllib.request
-          url = os.environ['NOTIFY_WEBHOOK_URL']
-          text = "🚨 テスト/lint が失敗したので、今回の batch は実行されていないよ（ラジオは生成されない）\n" + os.environ['RUN_URL']
-          key = 'content' if 'discord.com' in url else 'text'
-          req = urllib.request.Request(url, data=json.dumps({key: text}).encode(), headers={'Content-Type': 'application/json'})
-          urllib.request.urlopen(req, timeout=15)
-          EOF
+        run: python3 scripts/notify.py "🚨 テスト/lint が失敗したので、今回の batch は実行されていないよ（ラジオは生成されない）"
 
   run-batch:
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: write  # state.json をリポジトリに push するために必要
 
     steps:
+      - name: リポジトリを取得する
+        uses: actions/checkout@v7
+        with:
+          # いちばん新しい state.json から始める。既定では起動した時点のコミットになり、前の回の終わりを
+          # 待っていた実行や、GitHub の画面からのやり直しが、流した記事をもう一度流してしまう。
+          ref: ${{ github.ref_name }}
+          # バッチの実行中に、書き込み用のトークンを .git/config に残さない。
+          # notebooklm-py は同じプロセスツリーで動く第三者のコードで、それを読めてしまう。
+          persist-credentials: false
+
       - name: 必要なシークレットを確かめる
         env:
           NOTEBOOKLM_AUTH_JSON: ${{ secrets.NOTEBOOKLM_AUTH_JSON }}
@@ -102,13 +108,6 @@ jobs:
             echo "::warning::NOTIFY_WEBHOOK_URL シークレットが設定されていません。バッチは動きますが、エラーの報告も含めて Slack/Discord の通知は届きません。"
           fi
           echo "シークレットは揃っています。"
-
-      - name: リポジトリを取得する
-        uses: actions/checkout@v7
-        with:
-          # バッチの実行中に、書き込み用のトークンを .git/config に残さない。
-          # notebooklm-py は同じプロセスツリーで動く第三者のコードで、それを読めてしまう。
-          persist-credentials: false
 
       - name: Python を用意する
         uses: actions/setup-python@v7
@@ -137,12 +136,43 @@ jobs:
           python -c "import feedparser, yaml, httpx; print('pip の依存関係 OK')"
           command -v notebooklm
 
+      - name: 引き継ぎの印を作る
+        id: login
+        if: ${{ env.KEEP_SESSION == 'true' }}
+        env:
+          NOTEBOOKLM_AUTH_JSON: ${{ secrets.NOTEBOOKLM_AUTH_JSON }}
+        run: echo "key=notebooklm-login-$(python scripts/keep_session.py id)-" >> "$GITHUB_OUTPUT"
+
+      - name: 前の回のログインを取り出す
+        if: ${{ env.KEEP_SESSION == 'true' }}
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: ~/.notebooklm-session/sealed.gpg
+          key: ${{ steps.login.outputs.key }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.login.outputs.key }}
+
       - name: バッチを実行する
         id: batch
+        # ジョブの制限時間より先に、このステップだけを止める。ジョブごと止まると、下の push も動かず、
+        # 流した記事を次の回にもう一度流してしまう。
+        timeout-minutes: 50
         env:
           NOTEBOOKLM_AUTH_JSON: ${{ secrets.NOTEBOOKLM_AUTH_JSON }}
           NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
-        run: python radio_batch.py
+        run: |
+          # reported は「成否をバッチ自身が知らせた」の印。時間切れで止められたときは付かない（最後のステップを参照）
+          python scripts/keep_session.py run python radio_batch.py || code=$?
+          echo "reported=true" >> "$GITHUB_OUTPUT"
+          exit "${code:-0}"
+
+      - name: 新しくなったログインを次の回へ残す
+        if: ${{ !cancelled() && steps.batch.outputs.sealed == 'true' }}
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ~/.notebooklm-session/sealed.gpg
+          key: ${{ steps.login.outputs.key }}${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: state.json が変わっていればコミットして push する
         # バッチが失敗したときも動かす。main() は 0 以外で終わる前に、成功したトピックの既読を
@@ -162,5 +192,20 @@ jobs:
           fi
           git commit -m "chore: 既読の記録を更新"
           REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git pull --rebase "$REMOTE" "${GITHUB_REF_NAME}"
-          git push "$REMOTE" "HEAD:${GITHUB_REF_NAME}"
+          # ここで保存できないと、次の回に同じ記事をもう一度流す。取り合いや一時的な失敗なら、やり直せば通る
+          for wait in 5 15 30 0; do
+            if git pull --rebase "$REMOTE" "${GITHUB_REF_NAME}" && git push "$REMOTE" "HEAD:${GITHUB_REF_NAME}"; then
+              exit 0
+            fi
+            sleep "$wait"
+          done
+          exit 1
+
+      - name: バッチが知らせられなかった失敗を知らせる
+        # バッチの中の失敗は、バッチ自身が知らせる。ここは、始まる前（依存の用意など）に止まったとき、
+        # 時間切れで止められたとき、既読の記録を保存できなかったとき。
+        if: ${{ failure() && (steps.batch.outcome == 'success' || steps.batch.outputs.reported != 'true') }}
+        env:
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/notify.py "🚨 ラジオのワークフローが途中で止まったよ（準備の失敗か、時間切れか、既読の記録の保存の失敗）"

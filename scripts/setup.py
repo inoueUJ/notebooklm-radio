@@ -45,8 +45,8 @@ WORKFLOW_FILE = 'rss-radio.yml'
 PROFILE_ROOT = Path.home() / '.notebooklm' / 'profiles'
 AUTH_SECRET = 'NOTEBOOKLM_AUTH_JSON'
 WEBHOOK_SECRET = 'NOTIFY_WEBHOOK_URL'
-AUTH_DATE_VARIABLE = 'NOTEBOOKLM_AUTH_UPDATED'  # read by the (future) expiry canary
-CREDENTIAL_WARN_DAYS = 21  # sessions have lasted ~3.5 weeks; warn before that
+AUTH_DATE_VARIABLE = 'NOTEBOOKLM_AUTH_UPDATED'  # the weekly check shows the login's age from this
+CREDENTIAL_WARN_DAYS = 35  # sessions have lasted 15, 41 and 50 days; the weekly check suggests renewing from here too
 MIN_PYTHON = (3, 10)
 # How to run this script in the commands we print: macOS and most Linux have no `python`.
 PY = 'python' if os.name == 'nt' else 'python3'
@@ -280,8 +280,8 @@ def doctor(repo: str | None, profile: str) -> list[Check]:
                 login_name,
                 t(f'{days:.0f} 日前', f'{days:.0f} days old'),
                 t(
-                    f'セッションは約 3.5 週で切れてきた。{PY} scripts/setup.py renew で更新する',
-                    f'sessions have expired at ~3.5 weeks; run: {PY} scripts/setup.py renew',
+                    f'セッションはこれまで 15〜50 日で切れてきた。{PY} scripts/setup.py renew で更新する',
+                    f'sessions have expired after 15 to 50 days; run: {PY} scripts/setup.py renew',
                 ),
             )
         )
@@ -660,7 +660,10 @@ def find_dispatched_run(repo: str, since: datetime.datetime, attempts: int = 20)
 def watch_run(repo: str, run_id: int, assume_yes: bool) -> bool | None:
     """Follow the run to the end and say how it went. None when the user chose not to wait."""
     if not confirm(
-        t('終わるまでここで見届けますか？（3〜5 分ほど）', 'Wait here until it finishes (about 3–5 minutes)?'),
+        t(
+            '終わるまでここで見届けますか？（3〜5 分ほど。audio_wait_minutes を設定していれば、その分だけ長くなる）',
+            'Wait here until it finishes (about 3–5 minutes, longer if audio_wait_minutes is set)?',
+        ),
         True,
         assume_yes,
     ):
@@ -844,8 +847,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     )
     say(
         t(
-            f'  - Google のセッションは約 3.5 週で切れます。エラー通知が来たら {PY} scripts/setup.py renew を実行してください。',
-            f'  - Every ~3.5 weeks the Google session expires; when the error message arrives, run: {PY} scripts/setup.py renew',
+            f'  - Google のセッションはいずれ切れます（これまで 15〜50 日）。エラー通知が来たら {PY} scripts/setup.py renew を実行してください。',
+            f'  - The Google session expires after 15 to 50 days; when the error message arrives, run: {PY} scripts/setup.py renew',
         )
     )
     say(
