@@ -736,6 +736,19 @@ def test_long_messages_are_split_at_line_breaks(monkeypatch):
     assert posted == [{'text': '短い'}]
 
 
+def test_long_notifications_are_split_between_episodes(radio):
+    """2026-12-23 の本番の初回で、10 本目の見出しだけが 1 通目に残り、記事の一覧は 2 通目に回った。"""
+    warm_up(radio, [BLOG], solo_summary='要点を', limits={'per_feed': 7, 'solo': 7})
+    radio.nlm.answer = '\n'.join(['あ' * 250] * 3)
+    add(radio, BLOG, *(blog_entry(f'post-{i}', i) for i in range(7)))
+    radio.run()
+    messages = [p['text'] for p in radio.posted]
+    assert len(messages) > 1 and all(len(m) <= 3800 for m in messages)
+    assert sum(m.count('（Claude Blog）') for m in messages) == 7
+    for message in messages:  # どの番組も、題名と 3 行の要点が同じ 1 通に入っている
+        assert message.count('　　あ') == 3 * message.count('（Claude Blog）')
+
+
 def test_slack_link_survives_angle_brackets_in_the_title():
     line = rb.article_line({'title': 'Use <Image> & more', 'link': 'https://e.example/a', 'feed_name': 'F'}, False)
     assert line == '・<https://e.example/a|Use &lt;Image&gt; &amp; more>（F）'
