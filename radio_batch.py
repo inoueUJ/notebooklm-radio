@@ -1318,20 +1318,23 @@ def _post_webhook(webhook_url, payload, label):
 
 
 def post_text(webhook_url, text, label):
-    """文章を Slack / Discord の形で送る。長ければ行の切れ目で何通かに分ける。
+    """文章を Slack / Discord の形で送る。長ければ何通かに分ける。
 
+    text は文章か、かたまり（番組 1 本分など）の一覧。一覧なら、かたまりの途中ではなく境目で分ける。
+    1 つで上限を超えるかたまりだけは、行の切れ目で分ける。
     Discord は 1 通 2,000 字を超えると受け付けず、Slack は 4,000 字を超えると途中で切れて見える。
     """
     is_discord = 'discord.com' in webhook_url
     limit = 1900 if is_discord else 3800
     chunk = ''
-    for line in text.split('\n'):
-        line = line[:limit]
-        if chunk and len(chunk) + 1 + len(line) > limit:
-            _post_webhook(webhook_url, {'content': chunk} if is_discord else {'text': chunk}, label)
-            chunk = line
-        else:
-            chunk = f'{chunk}\n{line}' if chunk else line
+    for block in [text] if isinstance(text, str) else text:
+        for piece in [block] if len(block) <= limit else block.split('\n'):
+            piece = piece[:limit]
+            if chunk and len(chunk) + 1 + len(piece) > limit:
+                _post_webhook(webhook_url, {'content': chunk} if is_discord else {'text': chunk}, label)
+                chunk = piece
+            else:
+                chunk = f'{chunk}\n{piece}' if chunk else piece
     _post_webhook(webhook_url, {'content': chunk} if is_discord else {'text': chunk}, label)
 
 
@@ -1429,9 +1432,8 @@ def send_notification(webhook_url, episodes, waiting=(), given_up=(), waited=Fal
         # リンクは最初の 1 本の上にだけ置き、番号で音声と対応させる
         first = episode is siblings[0] and bool(episode.notebook_id)
         own = notebook_link(episode) if first and len(siblings) == 1 else ''
-        if first and len(siblings) > 1:
-            blocks.append(notebook_link(episode))
-        blocks.append(episode_block(episode, is_discord, len(siblings) > 1, waited, own))
+        block = episode_block(episode, is_discord, len(siblings) > 1, waited, own)
+        blocks.append(f'{notebook_link(episode)}\n{block}' if first and len(siblings) > 1 else block)
 
     parts = [headline(shown), *blocks] if shown else []
     unmade = [a for e in episodes if e.status == NOT_PREPARED for a in e.articles if a['link'] not in told]
@@ -1465,7 +1467,7 @@ def send_notification(webhook_url, episodes, waiting=(), given_up=(), waited=Fal
         lines = '\n'.join(article_line(a, is_discord) for a in given_up)
         parts.append(f'🙅 {MAX_SOURCE_TRIES} 日続けて取り込めなかったから、あきらめて既読にしたよ\n{lines}')
     if parts:
-        post_text(webhook_url, '\n'.join(parts), 'Notification')
+        post_text(webhook_url, parts, 'Notification')
 
 
 def send_no_news_notification(webhook_url):

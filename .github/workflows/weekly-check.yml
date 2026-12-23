@@ -21,6 +21,7 @@ concurrency:
 
 env:
   KEEP_SESSION: 'false'  # rss-radio.yml と同じ値にする（同じログインを引き継ぐ）
+  PYTHONUNBUFFERED: '1'  # ログを溜めずに出す。途中で止められた回でも、どこまで進んだかが残る
 
 jobs:
   check:

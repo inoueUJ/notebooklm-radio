@@ -26,6 +26,7 @@ env:
   # 'true' にすると、使うたびに新しくなるログインを次の回へ引き継ぐ。シークレットの固定のコピーより長く
   # もつことを期待した、任意の機能（scripts/keep_session.py）。だめならシークレットから始めるだけ。
   KEEP_SESSION: 'false'
+  PYTHONUNBUFFERED: '1'  # ログを溜めずに出す。途中で止められた回でも、どこまで進んだかが残る
 
 jobs:
   test:
