@@ -21,6 +21,7 @@ import datetime
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -185,20 +186,21 @@ def moved_feeds(config, results):
 
 
 def audio_cost(runs):
-    """音声 1 本が 5 時間の枠の何 % を使ったかの平均（要点を聞いた分も含む）。測れる回が無ければ None。
+    """音声 1 本が 5 時間の枠の何 % を使ったか（要点を聞いた分も含む）。回ごとの値の中央値。測れる回が無ければ None。
 
-    生成中の音声は枠を多めに押さえているので、全部の音声が完成した回だけで測る。
+    生成中の音声は枠を多めに押さえているので、全部の音声が完成した回だけで測る。途中で枠が戻った回は低く出る
+    （2026-12-25 は、10 本作って 0% → 6.8%）。減っていなければ見分けられないので、平均ではなく中央値にする。
     """
-    spent = made = 0
+    costs = []
     for run in runs:
         audio, usage = run.get('audio') or {}, run.get('usage') or {}
         before, after = ((usage.get(key) or {}).get('five_hour') for key in ('before', 'after'))
+        made = audio.get(rb.COMPLETED)
         unsettled = audio.get(rb.STARTED) or audio.get(rb.AUDIO_FAILED)
-        if before is None or after is None or after < before or unsettled:  # after < before は、途中で枠が戻った回
+        if not made or before is None or after is None or after < before or unsettled:
             continue
-        spent += after - before
-        made += audio.get(rb.COMPLETED, 0)
-    return spent / made if made else None
+        costs.append((after - before) / made)
+    return statistics.median(costs) if costs else None
 
 
 def operation_lines(runs, now, login_date=None):

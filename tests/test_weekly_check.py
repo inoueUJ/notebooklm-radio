@@ -159,9 +159,10 @@ def test_cost_per_audio_is_measured_only_when_every_audio_is_done():
         run({'five_hour': 0}, {'five_hour': 90}, completed=1, started=6),
         run({'five_hour': 80}, {'five_hour': 5}, completed=3),  # 途中で 5 時間の枠が戻った
         run({}, {'five_hour': 50}, completed=3),
-        run({'five_hour': 0}, {'five_hour': 10}, completed=1),
+        run({'five_hour': 0}, {'five_hour': 6.8}, completed=10),  # 0% から始めて途中で枠が戻ると、減ったように見えない
+        run({'five_hour': 0}, {'five_hour': 85}, completed=10),
     ]
-    assert wc.audio_cost(runs) == 8
+    assert round(wc.audio_cost(runs), 1) == 7.8
     assert '音声 1 本で 5 時間の枠の 8%' in wc.operation_lines(runs, NOW)[0]
     assert wc.audio_cost(runs[1:4]) is None and wc.audio_cost([]) is None
 
