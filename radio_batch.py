@@ -989,7 +989,8 @@ def summarize_source(notebook_id, source_id, question, fresh):
     except Exception as e:
         print(f"Warning: could not summarize {source_id}: {failure_reason(e)}")
         return []
-    answer = re.sub(r'\s*\[\d+(?:\s*[,\-–]\s*\d+)*\]', '', answer).replace('**', '')  # 引用番号 [1] と太字の記号を外す
+    # 引用番号（[1] や、出典に結び付かなかった [cite: 1]）と太字の記号を外す
+    answer = re.sub(r'\s*\[(?:cite:\s*)?\d+(?:\s*[,\-–]\s*\d+)*\]', '', answer).replace('**', '')
     lines = [re.sub(r'^\s*(?:[-*・•]|\d+[.)])\s*', '', line).strip() for line in answer.splitlines()]
     return [line[:300] for line in lines if line][:SUMMARY_MAX_LINES]
 

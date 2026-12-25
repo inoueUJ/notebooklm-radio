@@ -37,7 +37,7 @@ class FakeNotebookLM:
         self.audio_errors = []  # generate audio のたびに先頭から投げる例外（None なら成功）
         self.renders = []  # 音声の結末。先頭から 1 本ずつ使い、無ければ 'completed'
         self.room = 99  # 同時に作れる音声の本数。生成中の音声が利用枠を押さえている様子をまねる
-        self.answer = '1. 何が出たか [1]\n2. 何が変わるか [1, 2]\n3. **試せること**'
+        self.answer = '1. 何が出たか [1]\n2. 何が変わるか [1, 2] [cite: 3]\n3. **試せること**'
 
     def __call__(self, args, retries=1, input_text=None):
         self.calls.append(args)
