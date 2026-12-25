@@ -10,6 +10,9 @@ GitHub の定時実行は、混んでいると何時間も遅れる。作者の 
 入らなかったらしく、19 時間に 2 本しか届かなかった（11:07 の分が 17:39、18:07 の分が翌 1:29）。24 本に分けると、
 次の 23 時間に 18 本が全部届き（間隔の中央値は 59 分）、翌朝の 5:00 の回は 5:32 に自動で始まった。
 
+やり直しの 1 回目は、もう一方の版の notebooklm-py で試す（scripts/install_cli.py）。上げたばかりの版で作れない朝も、
+前の版で作って届けるため。違う版が無ければ、同じ版でもう一度試すだけになる。
+
 標準ライブラリと gh だけで動く。依存を入れないので、1 回の見回りは数秒で終わる。
 """
 
@@ -76,7 +79,9 @@ def main():
     go, reason = decide(runs, max_tries)
     print(f'{now:%H:%M} {start:%H:%M} の回: {reason}')
     if go:
-        github_api('-X', 'POST', f'{workflow}/dispatches', '-f', f'ref={branch}')
+        # いつもの版 → もう一方の版 → いつもの版の順に試す
+        other_cli = ['-f', 'inputs[other_cli]=true'] if len(runs) % 2 else []
+        github_api('-X', 'POST', f'{workflow}/dispatches', '-f', f'ref={branch}', *other_cli)
 
 
 if __name__ == '__main__':

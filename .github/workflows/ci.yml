@@ -3,6 +3,7 @@ name: CI
 # push と pull request のたびに、lint・テスト・notebooklm CLI の契約を確かめる（Dependabot の
 # 版上げも含む）。バッチのワークフローも毎回同じ検査をするが、定時の実行のときだけなので、
 # これがないと更新の PR が確かめられないまま残る。NotebookLM・webhook・state.json には触らない。
+# notebooklm-py の更新 PR だけは、通ったら自動でマージする（下の merge ジョブ）。
 on:
   push:
     branches: [main]
@@ -36,7 +37,7 @@ jobs:
         run: |
           # PATH に足すのは $HOME/.local/bin だけ（rss-radio.yml を参照）。
           echo "$HOME/.local/bin" >> $GITHUB_PATH
-          uv tool install "$(grep -E '^notebooklm-py' requirements-notebooklm.txt)"
+          python scripts/install_cli.py
 
       - name: lint
         run: |
@@ -48,3 +49,34 @@ jobs:
 
       - name: config.yaml を検査する
         run: python radio_batch.py --check-config
+
+  merge:
+    # notebooklm-py の更新だけは、テストを通れば自動でマージする（守りの全体は docs/OPERATIONS.md）。ほかの部品は人が
+    # マージする。自分のコピーでも自動にするなら、github.repository の行を自分のリポジトリに書き換える。
+    needs: test
+    if: >-
+      github.repository == 'inoueUJ/notebooklm-radio' &&
+      github.event_name == 'pull_request' &&
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      startsWith(github.head_ref, 'dependabot/pip/notebooklm-py-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: 作者のリポジトリから出た版なら、マージする
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # PyPI が公開のときに確かめた「どのリポジトリから出たか」の記録を見る。鍵だけを盗んで出された版には無い
+          version="${BRANCH#dependabot/pip/notebooklm-py-}"
+          wheel="notebooklm_py-$version-py3-none-any.whl"
+          curl -fsS "https://pypi.org/integrity/notebooklm-py/$version/$wheel/provenance" |
+            jq -e 'any(.attestation_bundles[].publisher; .repository == "teng-lin/notebooklm-py")'
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" -f merge_method=merge -f sha="$SHA"
