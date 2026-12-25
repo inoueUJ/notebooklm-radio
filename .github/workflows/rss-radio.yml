@@ -12,6 +12,11 @@ on:
     - cron: '50 21 * * *'  # 06:50 JST — 夜のあいだ（米国の昼）の発表を拾う
     - cron: '15 8 * * *'   # 17:15 JST — 日本・欧州の昼の発表を拾う
   workflow_dispatch:       # 手動実行
+    inputs:
+      other_cli:
+        description: もう一方の版の notebooklm-py で動かす（朝の見回りが、失敗した回のやり直しに使う）
+        type: boolean
+        default: false
 
 # 既定は読み取りだけ。state.json を push するジョブだけが書き込みの権限を持つ。
 permissions:
@@ -27,6 +32,10 @@ env:
   # もつことを期待した、任意の機能（scripts/keep_session.py）。だめならシークレットから始めるだけ。
   KEEP_SESSION: 'false'
   PYTHONUNBUFFERED: '1'  # ログを溜めずに出す。途中で止められた回でも、どこまで進んだかが残る
+  OTHER_CLI: ${{ inputs.other_cli }}  # どの版の notebooklm-py を入れるか（scripts/install_cli.py）
+  # このテンプレートを `git merge` で取り込んでいて、Dependabot を動かしていないコピー用。取り込み元（OWNER/NAME）を
+  # 書くと、notebooklm-py の版だけは毎回の終わりに自動で合わせ、次の回から使う。
+  PIN_FROM: ''
 
 jobs:
   test:
@@ -53,7 +62,7 @@ jobs:
         run: |
           # PATH に足すのは $HOME/.local/bin だけ（下のバッチのジョブを参照）。
           echo "$HOME/.local/bin" >> $GITHUB_PATH
-          uv tool install "$(grep -E '^notebooklm-py' requirements-notebooklm.txt)"
+          python scripts/install_cli.py
 
       - name: lint
         run: |
@@ -128,8 +137,7 @@ jobs:
           # uv 内部の venv の bin を PATH に足さないこと。上で pip が入れたパッケージが隠れて、
           # feedparser/httpx/yaml を import できなくなる。
           echo "$HOME/.local/bin" >> $GITHUB_PATH
-          # 版は requirements-notebooklm.txt にある（Dependabot はそこを上げる）。
-          uv tool install "$(grep -E '^notebooklm-py' requirements-notebooklm.txt)"
+          python scripts/install_cli.py
 
       - name: 環境を確かめる
         run: |
@@ -201,6 +209,22 @@ jobs:
             sleep "$wait"
           done
           exit 1
+
+      - name: notebooklm-py の版を、取り込み元に合わせる
+        # 上の保存とは分ける。ここで失敗しても、既読の記録は残り、次の回の終わりにまた試す。
+        if: ${{ !cancelled() && env.PIN_FROM != '' && steps.batch.outcome != 'skipped' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --depth 1 "https://github.com/$PIN_FROM.git" main
+          git checkout FETCH_HEAD -- requirements-notebooklm.txt
+          if git diff --staged --quiet; then
+            echo "版は $PIN_FROM と同じです。"
+            exit 0
+          fi
+          git commit -m "chore(deps): notebooklm-py の版を $PIN_FROM に合わせる"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF_NAME}"
 
       - name: バッチが知らせられなかった失敗を知らせる
         # バッチの中の失敗は、バッチ自身が知らせる。ここは、始まる前（依存の用意など）に止まったとき、

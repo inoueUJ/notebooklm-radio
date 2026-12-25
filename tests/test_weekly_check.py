@@ -348,32 +348,45 @@ def test_article_check_skips_text_mode_feeds(monkeypatch):
     assert probed == ['https://news.example.com/3']  # 最新の記事だけを見る
 
 
-class _FakeResponse:
-    def __init__(self, version):
-        self._version = version
-
-    def json(self):
-        return {'info': {'version': self._version}}
-
-
-def test_notebooklm_update_reports_only_a_newer_release(monkeypatch, tmp_path):
+def test_only_an_overdue_notebooklm_update_is_reported(monkeypatch, tmp_path):
+    """更新は自動で入る。待っている 2 週間は黙っていて、止まっているときだけ知らせる。"""
     pin = tmp_path / 'requirements-notebooklm.txt'
     pin.write_text('# comment\nnotebooklm-py[browser]==0.8.4\n')
     monkeypatch.setattr(wc, 'PIN_FILE', pin)
 
-    monkeypatch.setattr(wc.httpx, 'get', lambda *a, **k: _FakeResponse('0.8.10'))
-    assert wc.notebooklm_update() == ('0.8.4', '0.8.10')  # 文字列比較なら 0.8.10 < 0.8.4 になってしまう
-    monkeypatch.setattr(wc.httpx, 'get', lambda *a, **k: _FakeResponse('0.8.4'))
-    assert wc.notebooklm_update() is None
+    def update(yanked=False, **ages):
+        def released(days):
+            return [{'upload_time_iso_8601': (NOW - days * DAY).isoformat(), 'yanked': yanked}]
+
+        releases = {version.strip('v').replace('_', '.'): released(days) for version, days in ages.items()}
+        monkeypatch.setattr(wc.httpx, 'get', lambda *a, **k: wc.httpx.Response(200, json={'releases': releases}))
+        return wc.overdue_update(NOW)
+
+    assert update(v0_8_4=60, v0_8_3=90) is None
+    assert update(v0_8_4=60, v0_8_5=13) is None
+    # 新しい版が続けて出ても、待った日数は、入っていないいちばん古い版から数える
+    assert update(v0_8_4=60, v0_8_9=15, v0_8_10=1) == ('0.8.4', '0.8.10')  # 文字列の比較なら 0.8.9 が最新になる
+    assert update(v0_8_4=60, v0_9_0rc1=30) is None and update(yanked=True, v0_8_5=30) is None
 
     def offline(*a, **k):
         raise wc.httpx.ConnectError('offline')
 
     monkeypatch.setattr(wc.httpx, 'get', offline)
-    assert wc.notebooklm_update() is None
+    assert wc.overdue_update(NOW) is None
 
-
-def test_message_mentions_a_notebooklm_update():
     text = wc.build_message('p', 20, [], [], empty_recon(), None, is_discord=False, update=('0.8.4', '0.8.5'))
-    assert 'notebooklm-py 0.8.5 が出ている（いまは 0.8.4）' in text
+    assert '最新は 0.8.5' in text and 'まだ 0.8.4' in text
     assert 'notebooklm-py' not in wc.build_message('p', 20, [], [], empty_recon(), None, is_discord=False)
+
+
+def test_operation_record_shows_which_cli_version_ran():
+    def run(cli, audio='completed', **details):
+        return {'at': NOW.isoformat(), 'cli': cli, 'audio': {audio: 1}, **details}
+
+    runs = [run('0.8.6'), run('0.8.6'), run('0.8.7')]
+    assert wc.operation_lines(runs, NOW)[0].endswith('notebooklm-py 0.8.6 → 0.8.7')
+    runs = [run('0.8.6'), run('0.8.7', 'audio_failed'), run('0.8.6', instead_of='0.8.7')]
+    assert (
+        'notebooklm-py 0.8.6 → 0.8.7 → 0.8.6（0.8.7 では作れなかったので、次の版を待っている）'
+        in wc.operation_lines(runs, NOW)[0]
+    )

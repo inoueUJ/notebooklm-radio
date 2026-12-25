@@ -490,7 +490,7 @@ def run_notebooklm_json(args, retries=1, input_text=None):
 
 
 AUTH_EXPIRED_HINT = (
-    '認証切れ。手元のクローンで `python3 scripts/setup.py renew` を実行すれば直る'
+    '認証切れ。手元のクローンで `git pull` してから `python3 scripts/setup.py renew` を実行すれば直る'
     '（CLI の版合わせ → ログイン → 確認 → シークレット更新 → 実行の見届けまでやる）。'
     '手作業なら、CI 専用プロファイルで `notebooklm -p ci login --fresh` をやり直し、'
     '`gh secret set NOTEBOOKLM_AUTH_JSON < ~/.notebooklm/profiles/ci/storage_state.json` '
@@ -2379,6 +2379,11 @@ def is_unfinished(run):
     return bool(run.get('failed') or {AUDIO_FAILED, NOT_PREPARED, QUEUED} & (run.get('audio') or {}).keys())
 
 
+def is_complete(run):
+    """その回に、音声を作れて、作り残しも無かったか。使った CLI の版が動く証拠になる（scripts/install_cli.py）。"""
+    return bool({STARTED, COMPLETED, SCHEDULED} & (run.get('audio') or {}).keys()) and not is_unfinished(run)
+
+
 def save_progress(state, feed_results, episodes, now, **facts):
     """ここまでに作った番組の分だけ既読を進めて保存する。(保存した state, あきらめた記事) を返す。
 
@@ -2648,6 +2653,9 @@ def main():
             'first_run': [r['name'] for r in feed_results if r['first_run']],
             'waiting': [a['link'] for a in waiting],
             'login': os.environ.get('NOTEBOOKLM_SESSION'),  # 前の回から引き継げたか（scripts/keep_session.py）
+            # 使った CLI の版と、固定の版でなければ、代わりに使った元の固定（scripts/install_cli.py）
+            'cli': os.environ.get('NOTEBOOKLM_CLI'),
+            'instead_of': os.environ.get('NOTEBOOKLM_CLI_INSTEAD_OF'),
         }
 
         if not planned and not redo:
@@ -2705,6 +2713,13 @@ def main():
         if is_unfinished(saved[RUNS_KEY][-1]):
             # 0 以外で終わると、朝の見回り（.github/workflows/morning-tick.yml）が同じ朝のうちにやり直す
             sys.exit(1)
+        passed_over = facts['instead_of']
+        if passed_over and not any(is_complete(r) and r.get('instead_of') == passed_over for r in past_runs(state)):
+            send_maintenance_warning(
+                webhook_url,
+                f"↩️ notebooklm-py {passed_over} では最後まで作れなかったので、前の {facts['cli']} でやり直したよ。"
+                f"次の版が出るまで {facts['cli']} を使うね",
+            )
         print("Batch process completed successfully.")
 
     except Exception as e:

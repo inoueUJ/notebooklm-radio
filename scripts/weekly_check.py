@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from itertools import groupby
 from pathlib import Path
 from urllib.parse import urldefrag, urlparse
 
@@ -63,7 +64,8 @@ USAGE_LABELS = {'five_hour': '5 時間', 'weekly': '週'}
 # 固定している notebooklm CLI の版（CI と setup.py も同じファイルを読む）と、新しい版の問い合わせ先
 PIN_FILE = Path(__file__).resolve().parent.parent / 'requirements-notebooklm.txt'
 PYPI_URL = 'https://pypi.org/pypi/notebooklm-py/json'
-RELEASES_URL = 'https://github.com/teng-lin/notebooklm-py/releases'
+# 新しい版が、公開からこれだけたっても入っていなければ知らせる（更新の PR は公開の 7 日後に来る）
+UPDATE_OVERDUE = datetime.timedelta(days=14)
 
 
 def norm(url):
@@ -235,11 +237,18 @@ def operation_lines(runs, now, login_date=None):
         facts.append(f'ログインから {days} 日{kept}')
     except ValueError:
         days = 0  # 日付の記録が無い（手作業で更新した）
+
+    versions = [version for version, _runs in groupby(run['cli'] for run in runs if run.get('cli'))]
+    if versions:
+        # 固定の版で作れず、前の版に戻してある（scripts/install_cli.py）
+        passed_over = next((run.get('instead_of') for run in reversed(runs) if rb.is_complete(run)), None)
+        note = f'（{passed_over} では作れなかったので、次の版を待っている）' if passed_over else ''
+        facts.append(f"notebooklm-py {' → '.join(versions)}{note}")
     lines = [f"🎛 {'／'.join(facts)}"] if facts else []
     if days >= LOGIN_WARN_DAYS and logins.count('kept') < max(len(logins), 1):
         lines.append(
             '🔑 CI 用のログインは、これまで 15〜50 日で切れている。切れる前に、手元で '
-            '`python3 scripts/setup.py renew` を実行しておくと安心（3 分ほど）'
+            '`git pull` してから `python3 scripts/setup.py renew` を実行しておくと安心（3 分ほど）'
         )
     return lines
 
@@ -432,19 +441,29 @@ def _version_key(version):
     return tuple(int(n) for n in re.findall(r'\d+', version))
 
 
-def notebooklm_update():
-    """固定している notebooklm-py より新しい版が出ていれば (固定, 最新)、無ければ None。
+def overdue_update(now):
+    """notebooklm-py の新しい版が、公開から UPDATE_OVERDUE たってもまだ入っていなければ (固定, 最新)、無ければ None。
 
     上流は非公式 API の変化を追いかけて頻繁に直している。古い版に留まったせいで 2026-10-02 から
-    4 日止まった（Google の変更に対応した版は 10/01 に出ていた）ので、週に一度ここで知らせる。
-    Dependabot の PR は GitHub の通知に埋もれやすい。問い合わせに失敗したら黙って None。
+    4 日止まった（Google の変更に対応した版は 10/01 に出ていた）。更新の PR は Dependabot が出し、設定していれば
+    自動でマージされる（docs/OPERATIONS.md）ので、知らせるのは、それが止まっているときだけ。
+    問い合わせに失敗したら黙って None。
     """
     try:
         pinned = re.search(r'notebooklm-py\[browser\]==([\w.]+)', PIN_FILE.read_text(encoding='utf-8')).group(1)
-        latest = httpx.get(PYPI_URL, timeout=rb.FEED_TIMEOUT).json()['info']['version']
+        releases = httpx.get(PYPI_URL, timeout=rb.FEED_TIMEOUT).json()['releases']
+        newer = {
+            version: datetime.datetime.fromisoformat(files[0]['upload_time_iso_8601'])
+            for version, files in releases.items()
+            # 0.9.0rc1 のような試用版と、取り下げられた版は、Dependabot も出さない
+            if re.fullmatch(r'[\d.]+', version) and files and not files[0]['yanked']
+            if _version_key(version) > _version_key(pinned)
+        }
     except Exception:
         return None
-    return (pinned, latest) if _version_key(latest) > _version_key(pinned) else None
+    if not newer or now - min(newer.values()) < UPDATE_OVERDUE:
+        return None
+    return pinned, max(newer, key=_version_key)
 
 
 def _link(url, title, is_discord):
@@ -474,7 +493,8 @@ def _update_lines(update):
         return []
     pinned, latest = update
     return [
-        f"⬆️ notebooklm-py {latest} が出ている（いまは {pinned}）。Dependabot の更新 PR を確認して取り込む: {RELEASES_URL}"
+        f"⬆️ notebooklm-py の新しい版が出て {UPDATE_OVERDUE.days} 日以上たつのに、まだ {pinned}（最新は {latest}）。"
+        'Dependabot の更新 PR が、テストの失敗などで止まっていないかを見る'
     ]
 
 
@@ -565,7 +585,7 @@ def main():
             recon,
             recall,
             is_discord,
-            update=notebooklm_update(),
+            update=overdue_update(now),
             extra=operation_lines(runs, now, os.environ.get('NOTEBOOKLM_AUTH_UPDATED')),
         )
         print(text)

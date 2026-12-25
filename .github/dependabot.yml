@@ -1,17 +1,20 @@
 # notebooklm-py（requirements-notebooklm.txt）、バッチの Python パッケージ、GitHub Actions を
 # 新しく保つ。notebooklm-py は非公式で変わり続ける Google の API を使っていて、2026-10-02 に
 # バッチが壊れたのは、上流がもう修正を出していたのに古い版のままだったから。
-# 更新はそれぞれ PR として届き、ci.yml がテストと CLI の契約の確認を行い、人がマージする
-# （このコードはセッションの Cookie と一緒に動くので、版を自動では上げない）。
+# 更新はそれぞれ PR として届き、ci.yml がテストと CLI の契約の確認を行う。notebooklm-py は、通れば
+# 自動でマージする（ci.yml の merge ジョブ）。ほかは人がマージする。
 version: 2
 updates:
   - package-ecosystem: pip
     directory: /
     schedule:
-      interval: weekly
-      day: monday
-      time: '06:00'
+      interval: daily  # 平日の毎日
+      time: '03:00'    # 朝の回が終わる前に。その回の終わりに版を合わせるコピー（PIN_FROM）が、翌朝から使える
       timezone: Asia/Tokyo
+    # このコードは NotebookLM のログインと一緒に動く。乗っ取られて出された版は、たいてい数日で見つかって
+    # 消されるので、公開から 7 日待ってから使う。
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: 'chore(deps)'
     groups:

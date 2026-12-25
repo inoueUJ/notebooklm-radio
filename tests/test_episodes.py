@@ -13,6 +13,7 @@ import sys
 import pytest
 
 import radio_batch as rb
+from scripts import install_cli
 
 UTC = datetime.UTC
 SLACK = 'https://hooks.slack.com/x'
@@ -698,6 +699,30 @@ def test_progress_is_kept_even_if_the_batch_is_killed_midway(radio, monkeypatch)
     text = radio.run()
     assert radio.state['_runs'][-1]['aired'] == ['https://example.com/Queues']
     assert 'Queues' in text and 'opus' not in text.lower() and radio.state['_runs'][-1]['last_number'] == 3
+
+
+# --- notebooklm-py の版 ------------------------------------------------------------------
+
+
+def test_a_cli_update_that_cannot_make_the_radio_is_passed_over(radio, monkeypatch):
+    """上げたばかりの版で作れなければ、やり直しは前の版で作り、次の版が出るまでそのまま使う。知らせるのは 1 度だけ。"""
+    warm_up(radio, [CHANGELOG])
+
+    def edition(pinned, other=False):
+        version = install_cli.choose(pinned, rb.past_runs(radio.state), other)
+        monkeypatch.setenv('NOTEBOOKLM_CLI', version)
+        monkeypatch.setenv('NOTEBOOKLM_CLI_INSTEAD_OF', '' if version == pinned else pinned)
+        radio.nlm.audio_errors = [cli_error('RPC_ERROR')] * 9 if version == '0.8.7' else []
+        add(radio, CHANGELOG, entry(f'post-{len(radio.nlm.calls)}', len(radio.nlm.calls), summary='x'))
+        text = radio.run()
+        return version, radio.exit_code, '↩️ notebooklm-py 0.8.7 では最後まで作れなかった' in text
+
+    assert edition('0.8.6') == ('0.8.6', 0, False)
+    assert edition('0.8.7') == ('0.8.7', 1, False)
+    assert edition('0.8.7', other=True) == ('0.8.6', 0, True)
+    assert edition('0.8.7') == ('0.8.6', 0, False)
+    assert edition('0.8.8') == ('0.8.8', 0, False)
+    assert [r['cli'] for r in radio.state['_runs']] == ['0.8.6', '0.8.7', '0.8.6', '0.8.6', '0.8.8']
 
 
 # --- 要点・通知の体裁 --------------------------------------------------------------------

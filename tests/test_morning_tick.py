@@ -6,8 +6,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+import yaml
 
 from scripts import morning_tick as tick
+
+WORKFLOWS = Path(__file__).parents[1] / '.github/workflows'
 
 JST = ZoneInfo('Asia/Tokyo')
 
@@ -62,12 +65,26 @@ def test_main_starts_the_batch_once(monkeypatch, capsys):
     listing, dispatch = calls
     assert 'repos/o/r/actions/workflows/rss-radio.yml/runs' in listing
     assert 'created=>=2026-12-22T20:00:30Z' in listing and 'branch=main' in listing  # 5:00 JST は前日の UTC
-    assert 'repos/o/r/actions/workflows/rss-radio.yml/dispatches' in dispatch and 'ref=main' in dispatch
+    assert 'repos/o/r/actions/workflows/rss-radio.yml/dispatches' in dispatch and dispatch[-1] == 'ref=main'
 
     calls.clear()
     runs.append(run('success'))
     tick.main()
     assert len(calls) == 1 and 'この回は終わっている' in capsys.readouterr().out
+
+    # 失敗した回のやり直しは、もう一方の版の CLI → いつもの版の順に試す
+    for failures, other_cli in [(1, True), (2, False)]:
+        calls.clear()
+        runs[:] = [run('failure')] * failures
+        tick.main()
+        assert ('inputs[other_cli]=true' in calls[1]) is other_cli
+
+
+def test_the_batch_accepts_the_input_the_tick_sends():
+    """ワークフローに無い入力を渡すと、GitHub は起動そのものを断る（やり直しが 1 回も始まらない）。"""
+    batch = yaml.safe_load((WORKFLOWS / tick.WORKFLOW).read_text(encoding='utf-8'))
+    assert 'other_cli' in batch[True]['workflow_dispatch']['inputs']  # YAML では on が True になる
+    assert batch['env']['OTHER_CLI'] == '${{ inputs.other_cli }}'
 
 
 def test_hourly_ticks_are_24_daily_entries_not_one_hourly_line():
@@ -75,6 +92,5 @@ def test_hourly_ticks_are_24_daily_entries_not_one_hourly_line():
 
     schedule をコメントにしてあるテンプレートでも、使い始めた人がこの形で始められるようにする。
     """
-    workflow = Path(__file__).parents[1] / '.github/workflows/morning-tick.yml'
-    entries = re.findall(r"- cron: '([^']+)'", workflow.read_text(encoding='utf-8'))
+    entries = re.findall(r"- cron: '([^']+)'", (WORKFLOWS / 'morning-tick.yml').read_text(encoding='utf-8'))
     assert entries == [f'7 {hour} * * *' for hour in range(24)]

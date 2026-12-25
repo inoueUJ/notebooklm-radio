@@ -52,7 +52,7 @@ jobs:
         run: |
           # PATH に足すのは $HOME/.local/bin だけ（バッチのワークフローを参照）。
           echo "$HOME/.local/bin" >> $GITHUB_PATH
-          uv tool install "$(grep -E '^notebooklm-py' requirements-notebooklm.txt)"
+          python scripts/install_cli.py
 
       - name: 環境を確かめる
         run: |

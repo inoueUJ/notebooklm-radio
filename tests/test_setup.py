@@ -27,17 +27,15 @@ def test_pinned_version_is_read_from_the_pin_file():
     assert wizard.pinned_version()
 
 
-def test_workflows_install_the_cli_from_the_pin_file():
-    """版を書くのは requirements-notebooklm.txt の 1 か所だけ。ワークフローに直書きが残ると
-    Dependabot が上げても CI は古い版のままになる。"""
-    workflows = sorted((wizard.ROOT / '.github' / 'workflows').glob('*.yml'))
-    installs = [w.name for w in workflows if 'uv tool install' in w.read_text(encoding='utf-8')]
-    assert {'rss-radio.yml', 'weekly-check.yml', 'ci.yml'} <= set(installs)
-    for w in workflows:
-        text = w.read_text(encoding='utf-8')
-        assert 'notebooklm-py[browser]==' not in text, f'{w.name} hard-codes the notebooklm-py version'
-        if 'uv tool install' in text:
-            assert 'requirements-notebooklm.txt' in text, w.name
+def test_workflows_install_the_cli_only_through_the_script():
+    """版を書くのは requirements-notebooklm.txt の 1 か所で、選ぶのは scripts/install_cli.py だけ。ワークフローに
+    直書きが残ると、Dependabot が上げても、見回りが前の版に戻しても、そこだけ別の版になる。"""
+    workflows = (wizard.ROOT / '.github' / 'workflows').glob('*.yml')
+    texts = {w.name: w.read_text(encoding='utf-8') for w in workflows}
+    users = {name for name, text in texts.items() if 'scripts/install_cli.py' in text}
+    assert users >= {'rss-radio.yml', 'weekly-check.yml', 'ci.yml'}
+    for name, text in texts.items():
+        assert 'uv tool install' not in text and 'notebooklm-py[browser]' not in text, name
 
 
 def test_doctor_reports_missing_tools_without_running_anything(monkeypatch, tmp_path):

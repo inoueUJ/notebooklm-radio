@@ -2,7 +2,7 @@
 
 テストの大半は CLI を差し替えて動くので、上流がオプションを消したり改名したりしても気付けない。
 ここは本物の CLI の `--help` だけを見る(認証もネットワークも使わない)。CI では
-requirements-notebooklm.txt の版を入れてから走るので、Dependabot の更新 PR がそのまま検査になる。
+scripts/install_cli.py が版を入れてから走るので、Dependabot の更新 PR がそのまま検査になる。
 手元で CLI が無いか版が違うときは飛ばす。
 """
 
@@ -41,14 +41,14 @@ USED_OPTIONS = {
 def _cli_or_skip():
     if not shutil.which('notebooklm'):
         if os.environ.get('CI'):
-            pytest.fail('CI must install the notebooklm CLI before the tests (requirements-notebooklm.txt)')
+            pytest.fail('CI must install the notebooklm CLI before the tests (scripts/install_cli.py)')
         pytest.skip('notebooklm CLI is not installed')
     installed = wizard.installed_cli_version()
-    pinned = wizard.pinned_version()
-    if installed != pinned:
+    expected = os.environ.get('NOTEBOOKLM_CLI') or wizard.pinned_version()  # CI が入れた版（scripts/install_cli.py）
+    if installed != expected:
         if os.environ.get('CI'):
-            pytest.fail(f'CI installed notebooklm-py {installed}, but requirements-notebooklm.txt pins {pinned}')
-        pytest.skip(f'local notebooklm CLI is {installed}, the pin is {pinned}')
+            pytest.fail(f'CI should run notebooklm-py {expected}, but {installed} is installed')
+        pytest.skip(f'local notebooklm CLI is {installed}, the pin is {expected}')
 
 
 def _help(command, tmp_path):
