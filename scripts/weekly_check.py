@@ -66,7 +66,7 @@ USAGE_LABELS = {'five_hour': '5 時間', 'weekly': '週'}
 # どのサイトにも当てるので、発表ページがありうる場所（/product/ など）は、更新履歴の下だけに絞る
 NOT_ARTICLE_RE = re.compile(
     r'^(docs|help|support|status|community)\.'
-    r'|/(docs|discussions|events)/'
+    r'|/(docs|discussions|events)(/|$)'
     r'|/changelog/(product|product-group|month|label)/'
     r'|/(changelog|releases?|release-notes)$'
 )
