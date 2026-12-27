@@ -61,6 +61,15 @@ AUDIO_LABELS = {
     rb.NOT_PREPARED: '用意できず',
 }
 USAGE_LABELS = {'five_hour': '5 時間', 'weekly': '週'}
+# 記事ではないページ（norm した URL で見る）。Deep Research は発表の出典として、説明書・ヘルプ・障害情報・掲示板と、
+# 更新履歴の一覧も挙げる。「購読の穴」に混ぜると、本当の穴が埋もれる（2026-12-27 は、並べた 8 件が全部これだった）。
+# どのサイトにも当てるので、発表ページがありうる場所（/product/ など）は、更新履歴の下だけに絞る
+NOT_ARTICLE_RE = re.compile(
+    r'^(docs|help|support|status|community)\.'
+    r'|/(docs|discussions|events)/'
+    r'|/changelog/(product|product-group|month|label)/'
+    r'|/(changelog|releases?|release-notes)$'
+)
 # 固定している notebooklm CLI の版（CI と setup.py も同じファイルを読む）と、新しい版の問い合わせ先
 PIN_FILE = Path(__file__).resolve().parent.parent / 'requirements-notebooklm.txt'
 PYPI_URL = 'https://pypi.org/pypi/notebooklm-py/json'
@@ -345,7 +354,7 @@ def classify_found(found, aired, feed_links, followed_sites, scopes=(), watched=
     - gaps: 購読しているサイトの、どのフィードの守備範囲にも入らない記事（購読の穴。
       /news/ の外にあった anthropic.com/claude-opus-5-5 がこれ）
     - elsewhere: 購読していないサイト（ニュースサイトや、まだ購読していない一次情報）
-    記事の一覧ページそのもの（anthropic.com/news など）は数えない。
+    記事の一覧ページ（anthropic.com/news など）と、購読しているサイトの記事ではないページ（NOT_ARTICLE_RE）は数えない。
     """
     groups = {'aired': [], 'in_feeds': [], 'watched': [], 'filtered': [], 'gaps': [], 'elsewhere': []}
     seen = set()
@@ -365,7 +374,8 @@ def classify_found(found, aired, feed_links, followed_sites, scopes=(), watched=
         elif any(key.startswith(s) if partial else key == s or key.startswith(s + '/') for s, partial in scopes):
             groups['filtered'].append(item)
         elif site_of(item['url']) in followed_sites:
-            groups['gaps'].append(item)
+            if not NOT_ARTICLE_RE.search(key):
+                groups['gaps'].append(item)
         else:
             groups['elsewhere'].append(item)
     return groups
