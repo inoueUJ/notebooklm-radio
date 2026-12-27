@@ -240,6 +240,7 @@ def test_classify_found_does_not_call_docs_and_index_pages_a_gap():
         'https://help.openai.com/en/articles/9624314-model-release-notes',
         'https://status.openai.com/incidents/01M5E4G39TD1BW1QWHZG6RFA5H',
         'https://platform.claude.com/docs/en/models/opus-5-5/whats-new-opus-5-5',
+        'https://antigravity.google/docs/',
         'https://developers.cloudflare.com/changelog/product-group/network-security/2/',
         'https://developers.cloudflare.com/changelog/product/waf/',
         'https://openai.com/products/release-notes/',
