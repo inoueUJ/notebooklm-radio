@@ -233,6 +233,28 @@ def test_classify_found_separates_gaps_from_what_was_aired_or_is_in_feeds():
     assert [i['title'] for i in groups['elsewhere']] == ['news']
 
 
+def test_classify_found_does_not_call_docs_and_index_pages_a_gap():
+    pages = [
+        'https://docs.anthropic.com/en/release-notes/claude-code',
+        'https://community.openai.com/t/urgent-pro-200-weekly-allowance-suddenly-dropped/1445855',
+        'https://help.openai.com/en/articles/9624314-model-release-notes',
+        'https://status.openai.com/incidents/01M5E4G39TD1BW1QWHZG6RFA5H',
+        'https://platform.claude.com/docs/en/models/opus-5-5/whats-new-opus-5-5',
+        'https://developers.cloudflare.com/changelog/product-group/network-security/2/',
+        'https://openai.com/products/release-notes/',
+        'https://github.com/vercel/next.js/releases',
+        'https://github.com/orgs/community/discussions/214499',
+    ]
+    articles = [
+        'https://www.anthropic.com/claude-opus-5-5',
+        'https://github.com/changelog/2026-12-10-release-notes-ga/',
+    ]
+    sites = {wc.site_of(url) for url in pages + articles}
+    groups = wc.classify_found([{'url': url, 'title': url} for url in pages + articles], set(), set(), sites)
+    assert [item['url'] for item in groups.pop('gaps')] == articles
+    assert not any(groups.values())
+
+
 def test_feed_scopes_use_sitemap_prefixes_and_common_article_paths():
     config = {'feeds': [{'name': 'M', 'type': 'sitemap', 'url': 's', 'prefix': 'https://www.anthropic.com/claude-'}]}
     cloud = rss_result(
