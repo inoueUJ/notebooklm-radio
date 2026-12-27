@@ -241,12 +241,14 @@ def test_classify_found_does_not_call_docs_and_index_pages_a_gap():
         'https://status.openai.com/incidents/01M5E4G39TD1BW1QWHZG6RFA5H',
         'https://platform.claude.com/docs/en/models/opus-5-5/whats-new-opus-5-5',
         'https://developers.cloudflare.com/changelog/product-group/network-security/2/',
+        'https://developers.cloudflare.com/changelog/product/waf/',
         'https://openai.com/products/release-notes/',
         'https://github.com/vercel/next.js/releases',
         'https://github.com/orgs/community/discussions/214499',
     ]
     articles = [
         'https://www.anthropic.com/claude-opus-5-5',
+        'https://claude.com/product/claude-security',
         'https://github.com/changelog/2026-12-10-release-notes-ga/',
     ]
     sites = {wc.site_of(url) for url in pages + articles}
