@@ -79,7 +79,8 @@ RETRIES_KEY = '_retries'
 # 完成を確かめられなかった番組。次の回の最初に状態を見て、失敗していれば作り直す
 OPEN_KEY = '_open_audio'
 OPEN_AUDIO_MAX_AGE = datetime.timedelta(hours=48)
-# 記事ページを自分で読みに行く上限（1 フィードあたり）。普段は 0〜7 件で、障害明けの歯止め
+# 記事ページを自分で読みに行く上限（1 フィードあたり）。普段は 0〜7 件で、障害明けの歯止め。
+# まとめに入れる read_page の記事には掛けない（本文が原稿の材料なので、読まずに流すと題名だけになる）
 MAX_PAGE_FETCHES = 30
 # 記事ページから読めた本文がこれより短ければ、中身を読めていない（JavaScript で出すページなど）とみなす
 RESCUE_MIN_CHARS = 500
@@ -2325,9 +2326,10 @@ def check_rss_feeds(config, state, now=None):
 
         if solo or is_sitemap or read_page:
             # sitemap には題名も公開日も無く、1 記事 1 本の番組は本文の量で長さを決めるので、記事ページを読んでおく。
-            # 題名しか配信しないフィード（read_page）は、ここで読んだ本文を原稿に入れる
+            # 題名しか配信しないフィード（read_page）は、ここで読んだ本文を原稿に入れるので、流す分を全部読む
+            to_read = picked if read_page and not solo else picked[-MAX_PAGE_FETCHES:]
             misses = 0
-            for article in reversed(picked[-MAX_PAGE_FETCHES:]):
+            for article in reversed(to_read):
                 misses = 0 if enrich_from_page(article, from_sitemap=is_sitemap) else misses + 1
                 if misses == 3:
                     break  # このサイトは読ませてくれない（題名は NotebookLM が付けたもので補う）

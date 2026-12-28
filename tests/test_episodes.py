@@ -270,6 +270,23 @@ def test_read_page_fills_in_the_text_of_a_titles_only_feed(radio):
     assert '|Motion>（News）' in text and '|Sheets>（News・要約のみ）' in text
 
 
+def test_read_page_reads_every_article_that_airs(radio, monkeypatch):
+    """priority のフィードは溜まった分も全部流すので、ページを読む上限で切ると、残りが題名だけで流れてしまう。"""
+    monkeypatch.setattr(rb, 'MAX_PAGE_FETCHES', 2)
+    news = {'name': 'News', 'url': 'https://n.example/rss', 'topic': 'New', 'source_mode': 'text', 'read_page': True}
+    news['priority'] = True
+    warm_up(radio, [news])
+    names = ['Motion', 'Sheets', 'Library', 'Memory']
+    add(radio, news, *(entry(name, hours) for hours, name in enumerate(names, 1)))
+    for name in names:
+        radio.pages[f'https://example.com/{name}'] = page(name, article=f'{name} is out.')
+
+    radio.run()
+
+    (manuscript,) = radio.nlm.texts()
+    assert manuscript.count('収録範囲: 記事ページの本文') == len(names)
+
+
 def test_a_single_article_read_from_its_page_says_so():
     item = {'title': 'Motion', 'link': 'https://n.example/motion', 'feed_name': 'News', 'source_mode': 'text'}
     body = rb.build_text_source({**item, 'summary': 'Motion is out.', 'has_content': True, 'from_page': True})
