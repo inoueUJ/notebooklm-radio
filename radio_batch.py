@@ -79,7 +79,8 @@ RETRIES_KEY = '_retries'
 # 完成を確かめられなかった番組。次の回の最初に状態を見て、失敗していれば作り直す
 OPEN_KEY = '_open_audio'
 OPEN_AUDIO_MAX_AGE = datetime.timedelta(hours=48)
-# 記事ページを自分で読みに行く上限（1 フィードあたり）。普段は 0〜7 件で、障害明けの歯止め
+# 記事ページを自分で読みに行く上限（1 フィードあたり）。普段は 0〜7 件で、障害明けの歯止め。
+# まとめに入れる read_page の記事には掛けない（本文が原稿の材料なので、読まずに流すと題名だけになる）
 MAX_PAGE_FETCHES = 30
 # 記事ページから読めた本文がこれより短ければ、中身を読めていない（JavaScript で出すページなど）とみなす
 RESCUE_MIN_CHARS = 500
@@ -154,6 +155,7 @@ FEED_KEYS = {
     'priority',
     'source_mode',
     'full_text',
+    'read_page',
     'mode',
     'categories',
     'exclude',
@@ -282,11 +284,12 @@ def validate_config(config):
                 errors.append(f"{where}: `exclude` は、題名か URL に含まれていたら外す語（文字列）のリスト")
         if feed.get('episode', 'digest') not in EPISODE_KINDS:
             errors.append(f"{where}: `episode` は {sorted(EPISODE_KINDS)} のいずれか（実際: {feed['episode']!r}）")
-        for key in ('priority', 'full_text'):
+        for key in ('priority', 'full_text', 'read_page'):
             if key in feed and not isinstance(feed[key], bool):
                 errors.append(f"{where}: `{key}` は true / false")
-        if feed.get('full_text') and feed.get('source_mode') != TEXT_SOURCE_MODE:
-            warnings.append(f"{where}: `full_text` は `source_mode: text` のときしか使われない")
+        for key in ('full_text', 'read_page'):
+            if feed.get(key) and feed.get('source_mode') != TEXT_SOURCE_MODE:
+                warnings.append(f"{where}: `{key}` は `source_mode: text` のときしか使われない")
         if isinstance(feed.get('url'), str):
             key = f"sitemap:{feed['url']}:{feed.get('prefix')}" if ftype == 'sitemap' else feed['url']
             if key in seen_keys:
@@ -604,8 +607,9 @@ def _page_meta(page, key):
 def fetch_page(url):
     """記事ページを自分で読み、題名・説明・公開時刻・本文を返す。読めなければ None。
 
-    使い道は 3 つ: sitemap には URL しか無いので本当の題名と公開日を補う / 本文の量から音声の長さを決める /
-    NotebookLM が URL を取り込めなかったときに、本文をテキストで渡して救う。
+    使い道は 4 つ: sitemap には URL しか無いので本当の題名と公開日を補う / 本文の量から音声の長さを決める /
+    NotebookLM が URL を取り込めなかったときに、本文をテキストで渡して救う / 題名しか配信しないフィードの
+    記事（read_page）に本文を補う。
     名乗る User-Agent はフィードの取得と同じで、ブラウザのふりはしない。断られたら（403 など）あきらめる。
     """
     try:
@@ -629,12 +633,16 @@ def fetch_page(url):
     except ValueError:
         pass  # 載せていないサイトもある
     # 本文は <main>、無ければ <article>。どちらも無いページは、ナビや一覧を本文と取り違えるので空にする
-    body = re.search(r'<(main|article)\b[^>]*>(.*)</\1>', page, flags=re.S | re.I)
+    body = re.search(r'<main\b[^>]*>(.*)</main>', page, flags=re.S | re.I)
+    body = body or re.search(r'<article\b[^>]*>(.*)</article>', page, flags=re.S | re.I)
+    # <main> の終わりには、ほかの記事の一覧が付くことが多い。原稿に入れる本文（read_page）には、最初の <article> だけを使う
+    article = re.search(r'<article\b[^>]*>(.*?)</article>', body.group(0), flags=re.S | re.I) if body else None
     return {
         'title': title,
         'description': _page_meta(page, 'og:description'),
         'published': published,
-        'text': strip_html(body.group(2)) if body else '',
+        'text': strip_html(body.group(1)) if body else '',
+        'article': strip_html(article.group(1)) if article else '',
     }
 
 
@@ -645,6 +653,11 @@ def enrich_from_page(article, from_sitemap):
         return False
     article['description'] = page['description']
     article['page_text'] = page['text']
+    if article.get('read_page') and (page['article'] or page['description']):
+        # <article> が無いページは、どこまでがこの記事か決められないので、ページの説明文を要約として使う
+        article['summary'] = page['article'] or page['description']
+        article['has_content'] = bool(page['article'])
+        article['from_page'] = True
     if from_sitemap:
         # sitemap の題名は URL の末尾から作った仮のもの。lastmod は「更新日」なので公開日で置き換える
         # （sitemap の既読は URL の集合で判定するので、時刻を変えても既読には影響しない）
@@ -705,6 +718,14 @@ def build_text_source(article):
             '図・表・動画の中身は含まれません。'
         )
         body = f"## 記事の本文（ページから取り出したもの）\n\n{article['page_text']}"
+    elif summary and article.get('from_page'):
+        # 題名しか配信しないフィードの記事（read_page）
+        if article.get('has_content'):
+            note = '公式の記事ページから本文を取り出して収録しています。図・表・動画の中身は含まれません。'
+            body = f"## 記事の本文（ページから取り出したもの）\n\n{summary}"
+        else:
+            note = '公式の記事ページに付いている説明文のみを収録しています。**記事の全文ではありません。**'
+            body = f"## ページの説明文（原文のまま）\n\n{summary}"
     elif summary and article.get('has_content'):
         # 変更履歴のRSS（1項目の全文が content:encoded に入っている）など
         note = (
@@ -744,14 +765,15 @@ def build_digest_source(articles, title):
     """
     parts = [
         f"# {title}\n\n"
-        f"> ⚠️ 公式フィードが配信している範囲だけを {len(articles)} 項目に並べた原稿です。収録範囲が「要約のみ」"
+        f"> ⚠️ 公式のフィードか記事ページにある範囲だけを {len(articles)} 項目に並べた原稿です。収録範囲が「要約のみ」"
         "「題名のみ」の項目は、**記事の全文ではありません。**\n"
         "> 項目どうしは別々の記事です。内容を混ぜたり、関連づけたりしないでください。\n"
         "> ここに書かれていない内容を推測で補わず、詳細は「未確認」として扱ってください。"
     ]
     for number, article in enumerate(articles, 1):
         summary = article.get('summary') or ''
-        extent = '題名のみ' if not summary else '公式フィードの本文' if article.get('has_content') else '要約のみ'
+        origin = '記事ページ' if article.get('from_page') else '公式フィード'
+        extent = '題名のみ' if not summary else f'{origin}の本文' if article.get('has_content') else '要約のみ'
         parts.append(
             f"## {number}. {article['title']}（{article['feed_name']}）\n\n"
             f"- URL: {article['link']}\n"
@@ -2055,6 +2077,7 @@ def check_rss_feeds(config, state, now=None):
         is_sitemap = feed_cfg.get('type') == 'sitemap'
         solo = feed_cfg.get('episode') == 'solo'
         must_see = bool(feed_cfg.get('priority'))
+        read_page = bool(feed_cfg.get('read_page'))
         print(f"Checking feed: {name} ({url})")
 
         moved = None
@@ -2097,6 +2120,7 @@ def check_rss_feeds(config, state, now=None):
                     'source_mode': source_mode,
                     'summary': entry_summary(entry),
                     'has_content': bool(feed_cfg.get('full_text')) or entry_has_content(entry, link),
+                    'read_page': read_page,
                     # 番組の分け方と優先順（plan_episodes / select_articles）
                     'solo': solo,
                     'must_see': must_see,
@@ -2300,10 +2324,12 @@ def check_rss_feeds(config, state, now=None):
             if len(unread) > len(picked):
                 print(f"[{name}] {len(unread)} unread; processing {len(picked)}, carrying over the rest.")
 
-        if solo or is_sitemap:
-            # sitemap には題名も公開日も無く、1 記事 1 本の番組は本文の量で長さを決めるので、記事ページを読んでおく
+        if solo or is_sitemap or read_page:
+            # sitemap には題名も公開日も無く、1 記事 1 本の番組は本文の量で長さを決めるので、記事ページを読んでおく。
+            # 題名しか配信しないフィード（read_page）は、ここで読んだ本文を原稿に入れるので、流す分を全部読む
+            to_read = picked if read_page and not solo else picked[-MAX_PAGE_FETCHES:]
             misses = 0
-            for article in reversed(picked[-MAX_PAGE_FETCHES:]):
+            for article in reversed(to_read):
                 misses = 0 if enrich_from_page(article, from_sitemap=is_sitemap) else misses + 1
                 if misses == 3:
                     break  # このサイトは読ませてくれない（題名は NotebookLM が付けたもので補う）
