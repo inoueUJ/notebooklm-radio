@@ -158,8 +158,14 @@ def entry(name, hours=0, **fields):
     return rb.SimpleNamespace(id=link, link=link, title=name, published_parsed=published, **fields)
 
 
-def page(title, text='本文' * 2000, hours=0, description='説明文'):
-    return {'title': title, 'description': description, 'published': BASE + hours * HOUR, 'text': text}
+def page(title, text='本文' * 2000, hours=0, description='説明文', article=''):
+    return {
+        'title': title,
+        'description': description,
+        'published': BASE + hours * HOUR,
+        'text': text,
+        'article': article,
+    }
 
 
 SITEMAP = {'type': 'sitemap', 'url': 'https://s.example/sitemap.xml'}
@@ -242,6 +248,34 @@ def test_manuscript_says_how_much_was_read_and_keeps_items_apart():
     assert '収録範囲: 公式フィードの本文' in a and '2026-06-01' in a
     assert '収録範囲: 要約のみ' in b and '公開日: 不明' in b
     assert '収録範囲: 題名のみ' in c and 'https://e.example/c' in c
+
+
+def test_read_page_fills_in_the_text_of_a_titles_only_feed(radio):
+    """題名しか配信しない changelog は、記事ページの本文を原稿に入れる。どこまで読めたかは項目ごとに書く。"""
+    news = {'name': 'News', 'url': 'https://n.example/rss', 'topic': 'New', 'source_mode': 'text', 'read_page': True}
+    warm_up(radio, [news])
+    add(radio, news, entry('Motion', 1), entry('Sheets', 2), entry('Library', 3))
+    older = 'Earlier updates: Whiteboards'
+    radio.pages['https://example.com/Motion'] = page('Motion', f'Motion is out. {older}', article='Motion is out.')
+    radio.pages['https://example.com/Sheets'] = page('Sheets', f'Sheets is out. {older}', description='A summary.')
+
+    text = radio.run()
+
+    (manuscript,) = radio.nlm.texts()
+    first, motion, sheets, library = manuscript.split('\n\n---\n\n')
+    assert '収録範囲: 記事ページの本文' in motion and motion.rstrip().endswith('Motion is out.')
+    assert '収録範囲: 要約のみ' in sheets and sheets.rstrip().endswith('A summary.')  # <article> が無いページ
+    assert '収録範囲: 題名のみ' in library  # 読めなかったページ
+    assert 'Whiteboards' not in manuscript  # ページの終わりに並ぶ、ほかの更新は入れない
+    assert '|Motion>（News）' in text and '|Sheets>（News・要約のみ）' in text
+
+
+def test_a_single_article_read_from_its_page_says_so():
+    item = {'title': 'Motion', 'link': 'https://n.example/motion', 'feed_name': 'News', 'source_mode': 'text'}
+    body = rb.build_text_source({**item, 'summary': 'Motion is out.', 'has_content': True, 'from_page': True})
+    assert '記事ページから本文を取り出して' in body and body.endswith('Motion is out.\n') and 'RSS' not in body
+    body = rb.build_text_source({**item, 'summary': 'A summary.', 'has_content': False, 'from_page': True})
+    assert '記事の全文ではありません' in body and body.endswith('A summary.\n') and 'RSS' not in body
 
 
 def test_text_articles_without_solo_or_priority_still_fit_the_old_flow(radio):
@@ -375,6 +409,18 @@ def test_fetch_page_reads_title_date_and_body(web):
     assert found['text'].splitlines()[0] == 'Opus' and 'First line.\n' in found['text'] and 'a b' in found['text']
     for noise in ('Menu', 'Legal', 'var x'):
         assert noise not in found['text']
+    assert found['article'] == ''  # <article> の無いページ
+
+
+def test_fetch_page_tells_the_article_from_the_list_of_others(web):
+    """claude.com/changelog の記事ページは、<main> の終わりに前の更新が 8 件並ぶ。"""
+    web['text'] = (
+        '<article>Promo</article><main><h1>Motion</h1><dl>Product</dl><article class="body"><p>Motion is out.</p>'
+        '<p>On Team plans.</p></article><section><h2>Earlier updates</h2><article><h2>Sheets</h2></article></section></main>'
+    )
+    found = rb.fetch_page('https://s.example/a')
+    assert found['article'].splitlines() == ['Motion is out.', 'On Team plans.']
+    assert 'Sheets' in found['text']
 
 
 def test_fetch_page_gives_up_politely(web):
@@ -389,6 +435,7 @@ def test_fetch_page_gives_up_politely(web):
         'description': '',
         'published': None,
         'text': '',
+        'article': '',
     }
 
 
@@ -793,7 +840,8 @@ def test_new_keys_are_validated():
     feed = {'name': 'A', 'url': 'https://a.example/feed'}
     good = {
         'feeds': [
-            {**feed, 'episode': 'solo', 'priority': True, 'exclude': ['x'], 'source_mode': 'text', 'full_text': True}
+            {**feed, 'episode': 'solo', 'priority': True, 'exclude': ['x'], 'source_mode': 'text', 'full_text': True},
+            {**feed, 'url': 'https://t.example/rss', 'source_mode': 'text', 'read_page': True},
         ],
         'settings': {
             'limits': {'solo': 4},
@@ -805,7 +853,7 @@ def test_new_keys_are_validated():
     }
     assert rb.validate_config(good) == []
     bad = {
-        'feeds': [{**feed, 'episode': 'single', 'priority': 'yes', 'exclude': 'x', 'full_text': 1}],
+        'feeds': [{**feed, 'episode': 'single', 'priority': 'yes', 'exclude': 'x', 'full_text': 1, 'read_page': 'yes'}],
         'settings': {
             'limits': {'solo': 0},
             'audio': {'length': 'medium', 'min_chars': -1},
@@ -821,6 +869,7 @@ def test_new_keys_are_validated():
         '`priority`',
         '`exclude`',
         '`full_text`',
+        '`read_page`',
         'limits.solo',
         'audio.length',
         'audio.min_chars',
